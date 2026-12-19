@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -90,6 +91,51 @@ class BotDatabaseTests(unittest.TestCase):
             "WHERE admin_chat_id = 1 AND admin_message_id = 10"
         )
         self.assertEqual(reply["status"], "unknown")
+
+    def test_retention_removes_expired_prompts_and_only_stale_user_previews(self):
+        for user in (41, 42):
+            app.upsert_user({"id": user}, "private preview")
+            app.add_message_log(user, "user", user, "preview")
+        app.db_execute("UPDATE message_logs SET created_at='2000-01-01' WHERE chat_id=41")
+        app.add_message_log(41, "admin", 1, "recent reply")
+        for user in (1, 2):
+            app.moderation_repository.begin_config_input(app.DB_PATH, user, 100, "key")
+        app.db_execute("UPDATE admin_config_inputs SET expires_at=0 WHERE admin_id=1")
+        app.purge_expired_data()
+        self.assertEqual([r[0] for r in app.db_fetchall("SELECT admin_id FROM admin_config_inputs")], [2])
+        self.assertEqual(app.db_fetchone("SELECT last_message FROM users WHERE chat_id=41")[0], "private preview")
+        with patch.object(app, "MESSAGE_RETENTION_DAYS", 30):
+            app.purge_expired_data()
+        self.assertEqual([r[0] for r in app.db_fetchall("SELECT last_message FROM users ORDER BY chat_id")],
+                         ["", "private preview"])
+
+    def test_startup_snapshot_precedes_purge_and_failed_backup_skips_purge(self):
+        app.add_message_log(41, "user", 41, "before cleanup")
+        app.db_execute("UPDATE message_logs SET created_at='2000-01-01'")
+        with patch.object(app, "DB_BACKUP_ENABLED", True), patch.object(app, "MESSAGE_RETENTION_DAYS", 30):
+            with patch.object(app, "backup_database", side_effect=OSError("test")), \
+                 self.assertLogs("tg_bot", level="ERROR"), TestClient(app.app):
+                self.assertTrue(app.get_history(41))
+            with TestClient(app.app) as client:
+                self.assertEqual(client.get("/healthz").json()["backup_task"], "ok")
+                self.assertFalse(app.get_history(41))
+                with patch.object(app, "backup_task", None):
+                    self.assertEqual(client.get("/healthz").status_code, 503)
+            backup = next(app.DB_BACKUP_DIR.glob("bot-*.db"))
+            self.assertEqual(app.database.fetchone(backup, "SELECT text FROM message_logs")[0], "before cleanup")
+        with patch.object(app, "DB_BACKUP_ENABLED", False), TestClient(app.app) as client:
+            self.assertEqual(client.get("/healthz").json()["backup_task"], "disabled")
+
+    def test_runtime_backup_replace_failure_preserves_previous_snapshot(self):
+        with patch.object(app, "DB_BACKUP_ENABLED", True), patch.object(app, "datetime") as clock:
+            clock.now.return_value.strftime.return_value = "fixed"
+            backup = app.backup_database()
+            contents = backup.read_bytes()
+            app.add_message_log(41, "user", 41, "next")
+            with patch.object(Path, "replace", side_effect=OSError("replace failed")), self.assertRaises(OSError):
+                app.backup_database()
+            self.assertEqual(backup.read_bytes(), contents)
+            self.assertFalse(list(app.DB_BACKUP_DIR.glob("*.tmp")))
 
     def test_retention_cleanup_keeps_active_delivery_work(self) -> None:
         old_timestamp = "2000-01-01 00:00:00"
@@ -853,20 +899,23 @@ class BotDatabaseTests(unittest.TestCase):
         self.assertEqual(welcome_buttons[0]["style"], "primary")
         self.assertNotIn("style", welcome_buttons[1])
 
-        reply_buttons = app.exit_reply_keyboard(123)["inline_keyboard"][0]
-        self.assertEqual(reply_buttons[0]["text"], "退出回覆")
-        continue_button = app.admin_user_keyboard(
-            123,
-            viewer_admin_id=1,
-        )["inline_keyboard"][0][0]
-        self.assertEqual(reply_buttons[0]["style"], "danger")
-        self.assertTrue(reply_buttons[1]["callback_data"].startswith("detail:"))
+        app.set_admin_state(1, 123)
+        detail, exit_button = app.admin_dashboard_keyboard(1)["inline_keyboard"][0]
+        self.assertEqual(exit_button["text"], "退出回覆")
+        self.assertEqual(exit_button["style"], "danger")
+        self.assertEqual(exit_button["callback_data"], "cancel:123")
+        self.assertEqual(detail["callback_data"], "detail:123")
 
         with self.assertRaises(ValueError):
             app.inline_keyboard([[("Invalid", "invalid:1", "neon")]])
         with self.assertRaises(ValueError):
             app.inline_keyboard([[("Too", "many", "primary", "parts")]])
 
+
+    def test_unsupported_summaries_use_traditional_chinese(self):
+        for field, label in zip(("poll", "dice", "game", "invoice", "paid_media", "story", "checklist", "giveaway"),
+                                ("投票", "骰子", "遊戲", "帳單", "付費媒體", "動態", "清單", "抽獎"), strict=True):
+            self.assertEqual(app.message_content({field: {}}), f"[非文字訊息：{label}]")
 
     def test_command_normalization_and_welcome_positioning(self) -> None:
         self.assertEqual(app.normalize_command_text("/START@ExampleBot"), "/start")
@@ -905,6 +954,16 @@ class BotDatabaseTests(unittest.TestCase):
         self.assertTrue(logging.getLogger("httpx").disabled)
         self.assertTrue(logging.getLogger("httpcore").disabled)
 
+    def test_dynamic_retry_limit_affects_send_and_copy_without_reimport(self):
+        for method, args in ((app.send_message, (1, "test")), (app.copy_message, (1, 2, 3))):
+            error = app.TelegramAPIError("sendMessage", 429, "limited", retry_after=2)
+            with patch.object(app, "TELEGRAM_INLINE_RETRY_MAX_SECONDS", 0), \
+                 patch.object(app, "tg", AsyncMock(side_effect=error)) as tg, \
+                 patch.object(app.asyncio, "sleep", AsyncMock()) as sleep:
+                self.assertFalse(asyncio.run(method(*args)))
+                tg.assert_awaited_once()
+                sleep.assert_not_awaited()
+
     def test_telegram_rate_limit_uses_retry_after(self) -> None:
         rate_limit_error = app.TelegramAPIError(
             "sendMessage",
@@ -915,6 +974,7 @@ class BotDatabaseTests(unittest.TestCase):
         tg_mock = AsyncMock(side_effect=[rate_limit_error, {"ok": True}])
         sleep_mock = AsyncMock()
         with (
+            patch.object(app, "TELEGRAM_INLINE_RETRY_MAX_SECONDS", 5),
             patch.object(app, "tg", tg_mock),
             patch.object(app.asyncio, "sleep", sleep_mock),
         ):
@@ -925,6 +985,7 @@ class BotDatabaseTests(unittest.TestCase):
         sleep_mock.assert_awaited_once_with(2)
 
     def test_send_results_preserve_message_ids_and_error_types(self) -> None:
+        app.set_admin_state(1, 123)
         tg_mock = AsyncMock(
             side_effect=[
                 {
@@ -944,7 +1005,7 @@ class BotDatabaseTests(unittest.TestCase):
                 app.send_message(
                     1,
                     "hello",
-                    reply_markup=app.exit_reply_keyboard(123),
+                    reply_markup=app.admin_dashboard_keyboard(1),
                 )
             )
             copied = asyncio.run(app.copy_message(1, 2, 3))
@@ -954,11 +1015,7 @@ class BotDatabaseTests(unittest.TestCase):
         self.assertEqual(sent.message_id, 301)
         self.assertEqual(sent.message_thread_id, 9)
         sent_markup = tg_mock.await_args_list[0].args[1]["reply_markup"]
-        sent_exit_button = sent_markup["inline_keyboard"][0][0]
-        continue_button = app.admin_user_keyboard(
-            123,
-            viewer_admin_id=1,
-        )["inline_keyboard"][0][0]
+        sent_exit_button = sent_markup["inline_keyboard"][0][1]
         self.assertEqual(sent_exit_button["style"], "danger")
         self.assertEqual(copied.message_id, 302)
         self.assertFalse(rejected)

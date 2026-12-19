@@ -9,7 +9,7 @@ from dotenv import dotenv_values
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 sys.path.insert(0, str(DEFAULT_ENV_PATH.parent))
-from tg_bot.moderation_config import DEFAULT_MODEL, configure_moderation
+from tg_bot.moderation_config import configure_moderation
 from tg_bot.ai_providers import PROVIDERS, normalize_model
 
 

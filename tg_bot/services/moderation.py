@@ -12,12 +12,11 @@ import httpx
 
 from tg_bot.config import Settings
 from tg_bot.ai_providers import PROVIDERS, request_options
-from tg_bot.repositories import access, moderation
+from tg_bot.repositories import access, conversations, moderation
 from tg_bot.services import spam_rules
 from tg_bot.services.moderation_prompt import PROMPT_VERSION, REASON_LABELS, SYSTEM_PROMPT, parse_result
 
 
-DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 MEDIA_METHODS = {
     "photo": "sendPhoto", "video": "sendVideo", "animation": "sendAnimation",
     "audio": "sendAudio", "voice": "sendVoice", "document": "sendDocument",
@@ -134,13 +133,14 @@ def delivery_payload(message: dict[str, Any], chat_id: int) -> tuple[str, dict[s
 async def process_job(db_path: Path, job: sqlite3.Row, client: httpx.AsyncClient,
                       settings: Settings, admin_ids: set[int]) -> bool:
     update_id = int(job["update_id"])
-    if access.is_blacklisted(db_path, int(job["chat_id"])):
-        moderation.mark_blocked(db_path, update_id)
+    chat_id = int(job["chat_id"])
+    if await asyncio.to_thread(access.is_blacklisted, db_path, chat_id):
+        await asyncio.to_thread(moderation.mark_blocked, db_path, update_id)
         return False
     text = review_text(json.loads(job["snapshot"]))
     provider = ""
     model = ""
-    explicit = spam_rules.check_custom(db_path, text) if settings.spam_rules_enabled else None
+    explicit = await asyncio.to_thread(spam_rules.check_custom, db_path, text) if settings.spam_rules_enabled else None
     hint = spam_rules.check_builtin(text) if settings.spam_rules_enabled else None
     if explicit:
         result = Verdict("spam", explicit, reason_code="custom_rule")
@@ -148,23 +148,27 @@ async def process_job(db_path: Path, job: sqlite3.Row, client: httpx.AsyncClient
         result = Verdict("spam", hint, reason_code="builtin_rule")
     elif not settings.ai_moderation_enabled:
         result = Verdict("allow", "本地規則未命中；AI 審核未啟用")
+    elif ((conversation := await asyncio.to_thread(conversations.get, db_path, chat_id)) is not None
+          and conversation["last_admin_reply_at"] is not None):
+        result = Verdict("allow", "管理員已回覆過此聯絡人，免 AI 審核")
     elif not text.strip() and settings.moderation_media_policy == "allow":
         result = Verdict("allow", "按無文字媒體策略接收；未進行圖像或語音辨識")
     elif not text.strip() or len(text) > 8000:
         result = Verdict("uncertain", "無可審核文字或文字過長，請人工確認")
-    elif not moderation.reserve_request(db_path, update_id, settings.moderation_daily_limit):
+    elif not await asyncio.to_thread(moderation.reserve_request, db_path, update_id, settings.moderation_daily_limit):
         result = Verdict("uncertain", "已達到每日審核呼叫上限", True)
     else:
         provider, model = settings.ai_provider, settings.moderation_model
-        moderation.record_result(db_path, update_id, provider, model, "", "檢測中", prompt_version=PROMPT_VERSION)
+        await asyncio.to_thread(moderation.record_result, db_path, update_id, provider, model, "", "檢測中",
+                                prompt_version=PROMPT_VERSION)
         result = await classify(client, settings.moderation_key, model,
                                 text, settings.moderation_timeout_seconds, provider=provider, rule_hint=hint or "")
     verdict = "error" if result.failed else result.verdict
-    moderation.record_result(db_path, update_id, provider, model, verdict, result.reason,
-                             reason_code=result.reason_code, prompt_version=PROMPT_VERSION if provider else "")
+    await asyncio.to_thread(moderation.record_result, db_path, update_id, provider, model, verdict, result.reason,
+                            reason_code=result.reason_code, prompt_version=PROMPT_VERSION if provider else "")
     if result.verdict == "allow":
-        return moderation.approve(db_path, update_id, admin_ids)
-    moderation.hold(db_path, update_id, result.reason, verdict)
+        return await asyncio.to_thread(moderation.approve, db_path, update_id, admin_ids)
+    await asyncio.to_thread(moderation.hold, db_path, update_id, result.reason, verdict)
     return False
 
 
@@ -176,13 +180,13 @@ async def run_worker(db_path: Path, get_settings: Callable[[], Settings], admin_
         while True:
             job = None
             try:
-                job = moderation.claim_next(db_path)
+                wakeup.clear()
+                job = await asyncio.to_thread(moderation.claim_next, db_path)
                 if job and await process_job(db_path, job, client, get_settings(), admin_ids):
                     delivery_wakeup.set()
                 await notify()
                 if job:
                     continue
-                wakeup.clear()
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(wakeup.wait(), timeout=5)
             except asyncio.CancelledError:
@@ -192,5 +196,5 @@ async def run_worker(db_path: Path, get_settings: Callable[[], Settings], admin_
                 logger.error("Moderation worker failed update_id=%s", job["update_id"] if job else None)
                 if job:
                     with contextlib.suppress(Exception):
-                        moderation.hold(db_path, int(job["update_id"]), "審核異常，請人工確認")
+                        await asyncio.to_thread(moderation.hold, db_path, int(job["update_id"]), "審核異常，請人工確認")
                 await asyncio.sleep(2)

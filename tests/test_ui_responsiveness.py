@@ -5,6 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -69,6 +72,25 @@ class UIResponsivenessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("上一項操作仍在處理", self.telegram.await_args.args[1]["text"])
         self.assertEqual(app.get_admin_state(1), 50)
         self.assertEqual(conversations.get(self.db, 50)["unread_count"], 1)
+
+    async def test_busy_refresh_remains_ignored_even_when_lock_releases_during_claim(self):
+        lock = app.admin_ui_locks.setdefault(1, asyncio.Lock())
+        await lock.acquire()
+        loop = asyncio.get_running_loop()
+        claim = app.claim_update
+
+        def release_before_claim(update_id):
+            loop.call_soon_threadsafe(lock.release)
+            return claim(update_id)
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.app), base_url="http://test") as client:
+            with patch.object(app, "claim_update", side_effect=release_before_claim):
+                response = await client.post("/tg/webhook", json={"update_id": 123, "callback_query": self.callback()},
+                                             headers={"X-Telegram-Bot-Api-Secret-Token": app.WEBHOOK_SECRET})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(app.claim_update(123), "done")
+        self.assertIn("上一項操作仍在處理", self.telegram.await_args.args[1]["text"])
+        self.edit.assert_not_awaited()
 
     async def test_timed_out_edit_releases_lock_without_sending_duplicate_panel(self):
         async def stalled(*args, **kwargs):

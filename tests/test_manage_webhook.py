@@ -11,8 +11,8 @@ class CommandMenuTests(unittest.TestCase):
     def test_user_and_admin_command_scopes_are_separate(self, api_post) -> None:
         manage_webhook.configure_command_menus(
             "https://telegram.test",
-            {20, 10},
-            {10},
+            {20},
+            {10, 20},
         )
 
         self.assertEqual(api_post.call_count, 3)
@@ -28,14 +28,13 @@ class CommandMenuTests(unittest.TestCase):
         self.assertEqual(
             second_admin_payload["scope"], {"type": "chat", "chat_id": 20}
         )
-        self.assertEqual(first_admin_payload["commands"], manage_webhook.OWNER_COMMANDS)
+        self.assertEqual(first_admin_payload["commands"], manage_webhook.ADMIN_COMMANDS)
         self.assertEqual(second_admin_payload["commands"], manage_webhook.ADMIN_COMMANDS)
 
     def test_command_definitions_are_valid_and_unique(self) -> None:
         for commands in (
             manage_webhook.USER_COMMANDS,
             manage_webhook.ADMIN_COMMANDS,
-            manage_webhook.OWNER_COMMANDS,
         ):
             names = [item["command"] for item in commands]
             self.assertEqual(len(names), len(set(names)))

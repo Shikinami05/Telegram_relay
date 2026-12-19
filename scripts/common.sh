@@ -49,6 +49,10 @@ git_as_app() {
     runuser -u "$APP_USER" -- git "$@"
 }
 
+validate_initial_credentials() {
+    [[ -n "$1" && ! "$1" =~ [[:space:]] && "$2" =~ ^[0-9]+(,[0-9]+)*$ ]]
+}
+
 validate_release_tag() {
     local version="$1"
     [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]

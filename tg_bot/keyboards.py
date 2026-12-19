@@ -53,7 +53,7 @@ def admin_user_keyboard(
     return inline_keyboard(rows)
 
 
-def admin_dashboard_keyboard(counts: dict[str, int], *, show_ai_settings: bool = False,
+def admin_dashboard_keyboard(counts: dict[str, int], *,
                              active_chat_id: int | None = None) -> dict[str, Any]:
     rows: list[list[ButtonSpec]] = [
         [(f"未讀留言 · {counts['inbox']}", "queue:inbox:1", "primary"),
@@ -90,7 +90,7 @@ def queue_navigation_rows(queue_name: str, page: int, total_pages: int,
     return rows
 
 
-def conversation_queue_keyboard(rows: list[Any], queue_name: str, *, viewer_admin_id: int | None,
+def conversation_queue_keyboard(rows: list[Any], queue_name: str, *,
                                 page: int, total_pages: int, page_size: int,
                                 counts: dict[str, int], can_cleanup: bool = False) -> dict[str, Any]:
     navigation = queue_navigation_rows(queue_name, page, total_pages, counts)
@@ -126,13 +126,6 @@ def contact_keyboard(chat_id: int, *, queue_name: str, page: int, active_reply: 
          (ui.HOME, "admin:dashboard")],
     ])
     return inline_keyboard(rows)
-
-
-def exit_reply_keyboard(chat_id: int) -> dict[str, Any]:
-    return inline_keyboard([
-        [("退出回覆", f"cancel:{chat_id}", "danger"), ("使用者詳情", f"detail:{chat_id}")],
-        [("更多操作", f"more:{chat_id}"), ("返回會話列表", "queue:all:1")],
-    ])
 
 
 def welcome_keyboard() -> dict[str, Any]:

@@ -76,7 +76,11 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
     env:
+      TG_BOT_SKIP_DOTENV: "1"
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
@@ -85,7 +89,7 @@ jobs:
           ref: ${{ needs.prepare.outputs.release_tag }}
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - name: Validate release tag
         run: |
@@ -97,11 +101,20 @@ jobs:
           test "$(git cat-file -t "refs/tags/${RELEASE_TAG}")" = "tag"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
-      - run: bash -n scripts/*.sh
+      - run: for file in scripts/*.sh; do bash -n "$file"; done
       - run: bash tests/test_scripts.sh
       - run: python -m compileall -q tg_bot
       - run: python -m py_compile app.py scripts/manage_webhook.py scripts/manage_backup.py scripts/manage_moderation.py
       - run: python -m unittest discover -s tests -v
+      - name: Test upgrades with existing AI configuration
+        env:
+          AI_API_KEY: sk-ci-synthetic-configured-key
+          AI_MODEL: deepseek-v4-flash
+          AI_PROVIDER: deepseek
+          AI_MODERATION_ENABLED: "true"
+          ADMIN_IDS: "987654321"
+          OWNER_IDS: "987654321"
+        run: python -m unittest discover -s tests -v
 
   publish:
     needs:
@@ -126,4 +139,3 @@ jobs:
               --generate-notes \
               --title "${RELEASE_TAG}"
           fi
-

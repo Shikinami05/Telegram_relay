@@ -11,10 +11,12 @@ from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from weakref import WeakValueDictionary
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
+from scripts import manage_backup
 
 from tg_bot.config import (
     Settings,
@@ -23,7 +25,7 @@ from tg_bot.config import (
 )
 from tg_bot import database, keyboards, ui
 from tg_bot.admin_panel import build_admin_panel
-from tg_bot.keyboards import ButtonSpec
+from tg_bot.keyboards import ButtonSpec, inline_keyboard, pagination_navigation_row, welcome_keyboard
 from tg_bot.models import TelegramSendResult
 from tg_bot.repositories import access as access_repository
 from tg_bot.repositories import conversations as conversation_repository
@@ -38,8 +40,8 @@ from tg_bot.services import moderation as moderation_service
 from tg_bot.services.ai_settings import AISettingsController
 from tg_bot.services.moderation_ui import ModerationInbox
 from tg_bot.telegram import TelegramAPIError, request as telegram_request
-from tg_bot.text import (NOTIFICATION_TEXT_LIMIT, escape_html_limited, html_to_plain_text,
-                         needs_full_text, truncate_text, utf16_length)
+from tg_bot.text import (admin_command, escape_html_limited, html_to_plain_text,
+                         needs_full_text, notification_preview, truncate_text, utf16_length)
 
 if os.name == "posix":
     os.umask(0o077)
@@ -90,6 +92,8 @@ moderation_worker_task: asyncio.Task[None] | None = None
 moderation_wakeup: asyncio.Event | None = None
 ai_settings_controller: AISettingsController | None = None
 admin_ui_locks: dict[int, asyncio.Lock] = {}
+# Only active senders retain a lock; SQLite worker threads need not finish in submission order.
+sender_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
 @asynccontextmanager
@@ -98,16 +102,17 @@ async def lifespan(_: FastAPI):
     global admin_delivery_worker_task, admin_delivery_wakeup
     global moderation_worker_task, moderation_wakeup, ai_settings_controller
 
-    init_db()
+    await asyncio.to_thread(init_db)
     admin_ui_locks.clear()
     ai_settings_controller = None
-    recover_interrupted_work()
-    moderation_repository.recover(DB_PATH)
-    purge_expired_data()
+    await asyncio.to_thread(recover_interrupted_work)
+    await asyncio.to_thread(moderation_repository.recover, DB_PATH)
     try:
         await asyncio.to_thread(backup_database)
     except Exception:
-        logger.exception("Initial database backup failed")
+        logger.exception("Initial database backup failed; skipping retention cleanup")
+    else:
+        await asyncio.to_thread(purge_expired_data)
 
     telegram_client = httpx.AsyncClient(
         timeout=httpx.Timeout(20.0),
@@ -129,6 +134,8 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        if ai_settings_controller:
+            await ai_settings_controller.close()
         for task in (
             moderation_worker_task,
             admin_delivery_worker_task,
@@ -217,6 +224,10 @@ def purge_expired_data() -> None:
                 (f"-{MESSAGE_RETENTION_DAYS} days",),
             )
             conn.execute(
+                "UPDATE users SET last_message='' WHERE last_message<>'' AND NOT EXISTS "
+                "(SELECT 1 FROM message_logs m WHERE m.chat_id=users.chat_id AND m.sender_type='user')"
+            )
+            conn.execute(
                 "DELETE FROM message_links WHERE created_at < datetime('now', ?)",
                 (f"-{MESSAGE_RETENTION_DAYS} days",),
             )
@@ -270,6 +281,7 @@ def purge_expired_data() -> None:
             "DELETE FROM user_rate_limits WHERE window_started_at < ?",
             (int(time.time()) - 7 * 86400,),
         )
+        conn.execute("DELETE FROM admin_config_inputs WHERE expires_at < ?", (int(time.time()),))
         conn.execute("DELETE FROM moderation_usage WHERE day < date('now', '-30 days')")
         conn.execute(
             "DELETE FROM moderation_jobs WHERE status IN ('blocked','superseded','dismissed') "
@@ -283,22 +295,14 @@ def backup_database() -> Path | None:
     if not DB_BACKUP_ENABLED or not DB_PATH.exists():
         return None
 
-    DB_BACKUP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    enforce_private_mode(DB_BACKUP_DIR, 0o700)
     backup_path = DB_BACKUP_DIR / f"bot-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
-
-    with contextlib.closing(sqlite3.connect(DB_PATH, timeout=30)) as source:
-        with contextlib.closing(sqlite3.connect(backup_path)) as backup:
-            source.backup(backup)
-    enforce_private_mode(backup_path, 0o600)
+    manage_backup.copy_database(DB_PATH, backup_path)
     secure_database_files()
 
     if DB_BACKUP_KEEP > 0:
-        backups = sorted(DB_BACKUP_DIR.glob("bot-*.db"), key=lambda p: p.stat().st_mtime)
-        for existing_backup in backups:
+        manage_backup.prune_backups(DB_BACKUP_DIR, DB_BACKUP_KEEP, kind="bot")
+        for existing_backup in DB_BACKUP_DIR.glob("bot-*.db"):
             enforce_private_mode(existing_backup, 0o600)
-        for old_backup in backups[:-DB_BACKUP_KEEP]:
-            old_backup.unlink(missing_ok=True)
 
     return backup_path
 
@@ -381,8 +385,10 @@ async def send_message(
     reply_markup: dict[str, Any] | None = None,
     parse_mode: str | None = "HTML",
     rate_limit_retries: int = 1,
-    rate_limit_max_wait_seconds: int | None = TELEGRAM_INLINE_RETRY_MAX_SECONDS,
+    rate_limit_max_wait_seconds: int | None | Literal["default"] = "default",
 ) -> TelegramSendResult:
+    if rate_limit_max_wait_seconds == "default":
+        rate_limit_max_wait_seconds = TELEGRAM_INLINE_RETRY_MAX_SECONDS
     if len(text) > TELEGRAM_TEXT_LIMIT:
         logger.warning(
             "Telegram message exceeded limit; falling back to truncated plain text chat_id=%s",
@@ -502,8 +508,10 @@ async def copy_message(
     from_chat_id: int,
     message_id: int,
     rate_limit_retries: int = 1,
-    rate_limit_max_wait_seconds: int | None = TELEGRAM_INLINE_RETRY_MAX_SECONDS,
+    rate_limit_max_wait_seconds: int | None | Literal["default"] = "default",
 ) -> TelegramSendResult:
+    if rate_limit_max_wait_seconds == "default":
+        rate_limit_max_wait_seconds = TELEGRAM_INLINE_RETRY_MAX_SECONDS
     rate_limit_attempt = 0
     while True:
         try:
@@ -556,10 +564,6 @@ async def copy_message(
             return failed_send_result(exc)
 
 
-def inline_keyboard(rows: list[list[ButtonSpec]]) -> dict[str, Any]:
-    return keyboards.inline_keyboard(rows)
-
-
 # =========================
 # 使用者、歷史、封鎖名單
 # =========================
@@ -591,16 +595,6 @@ def add_admin_audit(
     )
 
 
-def user_label(user: dict[str, Any]) -> str:
-    username = user.get("username")
-    name = " ".join(
-        x for x in [user.get("first_name"), user.get("last_name")] if x
-    ).strip()
-    if username:
-        return f"@{username}"
-    return name or str(user.get("id"))
-
-
 def compact_timestamp(value: Any) -> str:
     if not value:
         return "-"
@@ -624,6 +618,12 @@ def row_user_label(row: sqlite3.Row) -> str:
         value for value in (row["first_name"], row["last_name"]) if value
     ).strip()
     return name or "未命名聯絡人"
+
+
+UNSUPPORTED_LABELS = {
+    "poll": "投票", "dice": "骰子", "game": "遊戲", "invoice": "帳單",
+    "paid_media": "付費媒體", "story": "動態", "checklist": "清單", "giveaway": "抽獎",
+}
 
 
 def message_content(message: dict[str, Any]) -> str:
@@ -662,9 +662,9 @@ def message_content(message: dict[str, Any]) -> str:
             if value
         ).strip()
         return f"[聯絡人] {name}".strip()
-    for kind in ("poll", "dice", "game", "invoice", "paid_media", "story", "checklist", "giveaway"):
+    for kind, label in UNSUPPORTED_LABELS.items():
         if kind in message:
-            return f"[非文字訊息：{kind}]"
+            return f"[非文字訊息：{label}]"
     return "[非文字訊息]"
 
 
@@ -735,28 +735,6 @@ def add_message_link(
 ) -> None:
     message_repository.add_link(
         DB_PATH,
-        user_chat_id,
-        user_message_id,
-        admin_chat_id,
-        admin_message_id,
-        direction,
-        link_kind,
-        admin_message_thread_id,
-    )
-
-
-def add_message_link_in_connection(
-    conn: sqlite3.Connection,
-    user_chat_id: int,
-    user_message_id: int,
-    admin_chat_id: int,
-    admin_message_id: int,
-    direction: str,
-    link_kind: str,
-    admin_message_thread_id: int | None = None,
-) -> None:
-    message_repository.add_link_in_connection(
-        conn,
         user_chat_id,
         user_message_id,
         admin_chat_id,
@@ -891,10 +869,6 @@ def clear_admin_state(
     )
 
 
-def clear_admin_states_for_target(chat_id: int) -> None:
-    conversation_repository.clear_admin_states_for_target(DB_PATH, chat_id)
-
-
 def record_user_activity(chat_id: int, increment_unread: bool = True) -> None:
     conversation_repository.record_user_activity(
         DB_PATH,
@@ -905,21 +879,6 @@ def record_user_activity(chat_id: int, increment_unread: bool = True) -> None:
 
 def get_conversation(chat_id: int) -> sqlite3.Row | None:
     return conversation_repository.get(DB_PATH, chat_id)
-
-
-def conversation_queue_filter(
-    queue_name: str,
-) -> tuple[str, str, tuple[Any, ...]]:
-    return conversation_repository.queue_filter(
-        queue_name,
-    )
-
-
-def count_conversation_queue(queue_name: str) -> int:
-    return conversation_repository.count_queue(
-        DB_PATH,
-        queue_name,
-    )
 
 
 def get_conversation_queue(
@@ -1048,29 +1007,17 @@ def admin_dashboard_keyboard(admin_id: int | None = None, *, counts: dict[str, i
     return keyboards.admin_dashboard_keyboard(counts, active_chat_id=get_admin_state(admin_id) if admin_id is not None else None)
 
 
-def pagination_navigation_row(callback_prefix: str, page: int, total_pages: int) -> list[ButtonSpec]:
-    return keyboards.pagination_navigation_row(callback_prefix, page, total_pages)
-
-
 def conversation_queue_keyboard(
     rows: list[sqlite3.Row], queue_name: str, viewer_admin_id: int | None = None,
     page: int = 1, total_pages: int = 1,
     *, counts: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     return keyboards.conversation_queue_keyboard(
-        rows, queue_name, viewer_admin_id=viewer_admin_id,
+        rows, queue_name,
         page=page, total_pages=total_pages, page_size=ADMIN_PAGE_SIZE,
         counts=get_queue_counts() if counts is None else counts,
         can_cleanup=viewer_admin_id is not None and is_owner(viewer_admin_id),
     )
-
-
-def exit_reply_keyboard(chat_id: int) -> dict[str, Any]:
-    return keyboards.exit_reply_keyboard(chat_id)
-
-
-def welcome_keyboard() -> dict[str, Any]:
-    return keyboards.welcome_keyboard()
 
 
 async def present_admin_view(
@@ -1103,7 +1050,7 @@ async def show_admin_dashboard(admin_id: int, callback: dict[str, Any] | None = 
     if not preserve_reply:
         clear_admin_state(admin_id)
     moderation_repository.cancel_config_input(DB_PATH, admin_id)
-    counts = get_queue_counts()
+    counts = await asyncio.to_thread(get_queue_counts)
     await present_admin_view(admin_id, ui.notice(notice) + format_admin_dashboard(admin_id, counts=counts),
                              admin_dashboard_keyboard(admin_id, counts=counts), callback)
 
@@ -1114,10 +1061,10 @@ async def show_conversation_queue(
 ) -> None:
     clear_admin_state(admin_id)
     moderation_repository.cancel_config_input(DB_PATH, admin_id)
-    counts = get_queue_counts()
+    counts = await asyncio.to_thread(get_queue_counts)
     total = counts[queue_name]
     page, pages, offset = paginate(page, total)
-    rows = get_conversation_queue(queue_name, limit=ADMIN_PAGE_SIZE, offset=offset)
+    rows = await asyncio.to_thread(get_conversation_queue, queue_name, limit=ADMIN_PAGE_SIZE, offset=offset)
     await present_admin_view(
         admin_id, ui.notice(notice) + format_conversation_queue(queue_name, rows, page, pages, total, counts=counts),
         conversation_queue_keyboard(rows, queue_name, admin_id, page, pages, counts=counts), callback,
@@ -1247,7 +1194,7 @@ def format_admin_delivery_message(delivery: sqlite3.Row) -> str:
     edited = "（已編輯）" if delivery["title"] == "使用者修改了訊息" else ""
     return (
         f"<b>{escape_html_limited(row_user_label(user), 100)}{edited}</b>\n\n"
-        f"{escape_html_limited(str(delivery['content_summary']), NOTIFICATION_TEXT_LIMIT)}\n\n"
+        f"{notification_preview(str(delivery['content_summary']))}\n\n"
         f"<b>最近聊天</b>\n{history}"
     )
 
@@ -1303,19 +1250,31 @@ async def alert_admin_delivery_failure(delivery: sqlite3.Row) -> bool:
     )
 
 
-async def process_admin_delivery(delivery: sqlite3.Row) -> None:
+def prepare_admin_delivery(delivery: sqlite3.Row) -> tuple[sqlite3.Row | None, str, dict[str, Any]] | None:
     if is_blacklisted(int(delivery["user_chat_id"])):
         db_execute("UPDATE admin_deliveries SET status='canceled', updated_at=CURRENT_TIMESTAMP "
                    "WHERE id=? AND status='sending'", (delivery["id"],))
-        return
-    if not db_fetchone("SELECT 1 FROM admin_deliveries WHERE id=? AND status='sending'", (delivery["id"],)):
-        return
-    event = db_fetchone("SELECT conversation_seq FROM inbound_events WHERE update_id=?", (delivery["update_id"],))
-    read_through = int(event["conversation_seq"]) if event else 0
+        return None
+    text, markup = "", {}
+    if delivery["delivery_kind"] == "notification":
+        event = db_fetchone("SELECT conversation_seq FROM inbound_events WHERE update_id=?", (delivery["update_id"],))
+        text = format_admin_delivery_message(delivery)
+        markup = admin_user_keyboard(int(delivery["user_chat_id"]), int(delivery["admin_chat_id"]),
+                                     read_through_seq=int(event["conversation_seq"]) if event else 0)
     reviewed = moderation_repository.get(DB_PATH, int(delivery["update_id"]))
     if reviewed and not moderation_repository.is_current(DB_PATH, int(delivery["update_id"])):
-        db_execute("UPDATE admin_deliveries SET status='canceled' WHERE id=?", (delivery["id"],))
+        db_execute("UPDATE admin_deliveries SET status='canceled' WHERE id=? AND status='sending'", (delivery["id"],))
+        return None
+    if not db_fetchone("SELECT 1 FROM admin_deliveries WHERE id=? AND status='sending'", (delivery["id"],)):
+        return None
+    return reviewed, text, markup
+
+
+async def process_admin_delivery(delivery: sqlite3.Row) -> None:
+    prepared = await asyncio.to_thread(prepare_admin_delivery, delivery)
+    if prepared is None:
         return
+    reviewed, text, markup = prepared
 
     async def copy_reviewed(to_chat_id: int, from_chat_id: int, message_id: int) -> TelegramSendResult:
         if not reviewed:
@@ -1330,12 +1289,8 @@ async def process_admin_delivery(delivery: sqlite3.Row) -> None:
         delivery,
         partial(send_message, rate_limit_retries=0),
         copy_reviewed,
-        format_admin_delivery_message,
-        lambda chat_id, viewer_admin_id: admin_user_keyboard(
-            chat_id,
-            viewer_admin_id=viewer_admin_id,
-            read_through_seq=read_through,
-        ),
+        text,
+        markup,
         complete_admin_delivery,
         mark_admin_delivery_unknown,
         defer_or_fail_admin_delivery,
@@ -1382,9 +1337,11 @@ def get_ai_settings_controller() -> AISettingsController:
     return ai_settings_controller
 
 
-async def enqueue_moderation(message: dict[str, Any], update_id: int, text: str, *, edited: bool) -> None:
+async def enqueue_moderation(message: dict[str, Any], update_id: int, text: str, *, edited: bool,
+                             acknowledge: bool = True) -> None:
     chat_id = int(message["chat"]["id"])
-    status = moderation_repository.enqueue(
+    status = await asyncio.to_thread(
+        moderation_repository.enqueue,
         DB_PATH, update_id, chat_id, int(message["message_id"]),
         moderation_service.snapshot(message), text, edited,
     )
@@ -1394,12 +1351,12 @@ async def enqueue_moderation(message: dict[str, Any], update_id: int, text: str,
     if status == "queued":
         if moderation_wakeup:
             moderation_wakeup.set()
-        if not edited:
+        if not edited and acknowledge:
             await send_message(chat_id, "留言已收到，我看到後會通過 Bot 回覆你。")
 
 
 async def notify_moderation_pending() -> None:
-    if moderation_repository.claim_error_notice(DB_PATH):
+    if await asyncio.to_thread(moderation_repository.claim_error_notice, DB_PATH):
         for admin_id in sorted(ADMIN_IDS):
             await send_message(
                 admin_id, "防廣告檢測出現故障，部分留言已暫存，請檢查設定。",
@@ -1441,10 +1398,17 @@ def normalize_command_text(text: str) -> str:
 
 async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
     chat_id = int(message["chat"]["id"])
-    if is_blacklisted(chat_id):
+    if await asyncio.to_thread(is_blacklisted, chat_id):
         return
 
-    allowed, should_notify, retry_after = check_user_rate_limit(chat_id)
+    acknowledge = True
+    if group_id := message.get("media_group_id"):
+        allowed, should_notify, retry_after, acknowledge = await asyncio.to_thread(
+            access_repository.check_message_rate_limit, DB_PATH, chat_id, USER_RATE_LIMIT_COUNT,
+            USER_RATE_LIMIT_WINDOW_SECONDS, USER_RATE_LIMIT_COOLDOWN_SECONDS, group_id,
+        )
+    else:
+        allowed, should_notify, retry_after = await asyncio.to_thread(check_user_rate_limit, chat_id)
     if not allowed:
         if should_notify:
             await send_message(
@@ -1464,10 +1428,11 @@ async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
 
     text = message_content(message)
     if AI_MODERATION_ENABLED or SETTINGS.spam_rules_enabled:
-        await enqueue_moderation(message, update_id, text, edited=False)
+        await enqueue_moderation(message, update_id, text, edited=False, acknowledge=acknowledge)
         return
 
-    persist_user_event(
+    saved = await asyncio.to_thread(
+        persist_user_event,
         update_id,
         message["from"],
         text,
@@ -1475,7 +1440,10 @@ async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
         event_type="message",
         title="收到使用者訊息",
     )
-    await send_message(chat_id, "留言已收到，我看到後會通過 Bot 回覆你。")
+    if not saved:
+        return
+    if acknowledge:
+        await send_message(chat_id, "留言已收到，我看到後會通過 Bot 回覆你。")
     if admin_delivery_wakeup:
         admin_delivery_wakeup.set()
 
@@ -1484,10 +1452,12 @@ async def handle_user_edited_message(message: dict[str, Any], update_id: int) ->
     user = message["from"]
     chat_id = int(message["chat"]["id"])
     command_text = normalize_command_text(message.get("text") or "")
-    if is_blacklisted(chat_id) or command_text.strip() in {"/start", "/myid"} or command_text.startswith("/start "):
+    if command_text.strip() in {"/start", "/myid"} or command_text.startswith("/start "):
+        return
+    if await asyncio.to_thread(is_blacklisted, chat_id):
         return
 
-    allowed, should_notify, retry_after = check_user_rate_limit(chat_id)
+    allowed, should_notify, retry_after = await asyncio.to_thread(check_user_rate_limit, chat_id)
     if not allowed:
         if should_notify:
             await send_message(
@@ -1502,7 +1472,8 @@ async def handle_user_edited_message(message: dict[str, Any], update_id: int) ->
         await enqueue_moderation(message, update_id, text, edited=True)
         return
 
-    persist_user_event(
+    await asyncio.to_thread(
+        persist_user_event,
         update_id,
         user,
         text,
@@ -1624,9 +1595,7 @@ async def send_admin_reply_uncertain(admin_id: int, target_chat_id: int) -> None
     )
 
 
-async def handle_admin_command(
-    admin_id: int, text: str, message: dict[str, Any] | None = None, update_id: int | None = None,
-) -> bool:
+async def handle_admin_command(admin_id: int, text: str) -> bool:
     if not is_admin(admin_id):
         return False
     command = text.split(maxsplit=1)[0] if text else ""
@@ -1660,23 +1629,34 @@ async def handle_admin_command(
     return True
 
 
+async def handle_admin_edit(message: dict[str, Any]) -> None:
+    admin_id = int(message["from"]["id"])
+    if not is_admin(admin_id) or not is_private_chat_message(message) or message["chat"]["id"] != admin_id:
+        return
+    if await get_ai_settings_controller().message(message, edited=True):
+        return
+    link = await asyncio.to_thread(get_message_link, admin_id, message["message_id"])
+    if link and link["direction"] == "admin_to_user":
+        await send_message(admin_id, "目前不支援同步修改已傳送給對方的訊息，請重新傳送更正內容")
+
+
 async def handle_admin_message(message: dict[str, Any], update_id: int | None = None) -> None:
     admin_id = int(message["from"]["id"])
     if not is_admin(admin_id):
         return
 
-    if await get_ai_settings_controller().message(message):
+    controller = get_ai_settings_controller()
+    command = admin_command(message)
+    if command:
+        controller.cancel_test(admin_id)
+    if await controller.message(message):
         return
 
-    text = normalize_command_text(message.get("text") or message.get("caption") or "")
-    content = message_content(message)
-    if text.startswith("/"):
+    if command:
         moderation_repository.cancel_config_input(DB_PATH, admin_id)
-
-    if await handle_admin_command(admin_id, text, message, update_id):
-        return
-
-    if text.startswith("/"):
+        text = normalize_command_text(message["text"])
+        if await handle_admin_command(admin_id, text):
+            return
         await send_message(
             admin_id,
             "<b>未知管理員指令</b>\n\n請從命令選單選擇，或返回首頁。",
@@ -1684,6 +1664,7 @@ async def handle_admin_message(message: dict[str, Any], update_id: int | None = 
         )
         return
 
+    content = message_content(message)
     target_chat_id, target_source = resolve_admin_message_target(admin_id, message)
     if target_source == "unmapped_reply":
         clear_admin_state(admin_id)
@@ -1822,56 +1803,22 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
         await answer_callback_query(callback_id, "該按鈕已失效，請打開首頁")
         return
     action, value = data.split(":", 1)
+    if action != "ai" and ai_settings_controller:
+        ai_settings_controller.cancel_test(admin_id)
     if action == "ai":
         if not is_owner(admin_id):
             await answer_callback_query(callback_id, "僅負責人可管理防廣告")
             return
-        clear_admin_state(admin_id)
-        await answer_callback_query(callback_id)
+        if value.startswith("test_confirm:"):
+            await answer_callback_query(callback_id, "正在背景測試，請稍候")
+        else:
+            clear_admin_state(admin_id)
+            await answer_callback_query(callback_id)
         await get_ai_settings_controller().callback(admin_id, value, callback)
         return
     moderation_repository.cancel_config_input(DB_PATH, admin_id)
     if action == "cleanup":
-        if not is_owner(admin_id):
-            await answer_callback_query(callback_id, "僅負責人可刪除所有會話")
-            return
-        if value == "all":
-            clear_admin_state(admin_id)
-            try:
-                token, count = conversation_repository.prepare_cleanup(DB_PATH, admin_id)
-            except ValueError as exc:
-                await answer_callback_query(callback_id, str(exc))
-                return
-            if not count:
-                await answer_callback_query(callback_id, "目前沒有可刪除的會話")
-                await show_conversation_queue(admin_id, "all", callback=callback)
-                return
-            await answer_callback_query(callback_id)
-            await present_admin_view(
-                admin_id, f"<b>刪除所有會話？</b>\n\n目前列出的 {count} 個會話將從所有管理員的列表移除，"
-                "並退出相應的持續回覆。\n\n<b>保留的內容</b>\n聊天記錄、原生 Reply 對應與 Telegram 訊息都會保留，"
-                "不會解除封鎖或刪除暫存留言。\n\n<b>留言保護</b>\n確認期間新增、收到新留言或編輯的會話不會被刪除；"
-                "已移除的會話在對方再次留言後會恢復。\n\n確認有效期為 3 分鐘。",
-                inline_keyboard([[("確認刪除所有會話", f"cleanup:confirm:{token}", "danger")],
-                                 [("保留所有會話", f"cleanup:cancel:{token}")],
-                                 [("返回所有會話", "queue:all:1")]]), callback,
-            )
-            return
-        operation, _, token = value.partition(":")
-        if (operation not in {"confirm", "cancel"} or not token.isascii() or len(token) != 16
-                or any(not (char.isalnum() or char in "-_") for char in token)):
-            await answer_callback_query(callback_id, "確認資料無效")
-            return
-        result = conversation_repository.finish_cleanup(DB_PATH, admin_id, token, cancel=operation == "cancel")
-        if result.status == "archived":
-            notice = f"已移除 {result.archived} 個會話；保留 {result.preserved} 個新增或更新的會話。聊天記錄未刪除。"
-        elif result.status == "canceled":
-            notice = "已取消，所有會話與未讀狀態都保留。"
-        else:
-            await answer_callback_query(callback_id, "確認已使用、過期或失效，未刪除任何會話")
-            return
-        await answer_callback_query(callback_id, "會話整理完成" if result.status == "archived" else "已取消")
-        await show_conversation_queue(admin_id, "all", callback=callback, notice=notice)
+        await _cleanup_callback(callback, admin_id, value)
         return
     if action.startswith("broadcast") or action in {"takeover", "close", "resolve", "reopen"}:
         await answer_callback_query(callback_id, "該功能已移除，請使用聊天列表")
@@ -1879,6 +1826,72 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
     if action.startswith("moderation"):
         await handle_moderation_callback(callback, action, value)
         return
+    if action == "delivery_retry":
+        if not is_owner(admin_id) or not value.isascii() or not value.isdigit() or len(value) > 18:
+            await answer_callback_query(callback_id, "無權限或參數無效")
+            return
+        status = retry_admin_delivery(int(value))
+        if status == "pending" and admin_delivery_wakeup:
+            admin_delivery_wakeup.set()
+        await answer_callback_query(callback_id, "已重新排隊" if status == "pending" else "目前不能重試")
+        return
+    if action in {"settings", "admin", "queue", "read_all", "refresh"}:
+        await _navigation_callback(callback, admin_id, action, value)
+    elif action == "read":
+        await _read_callback(callback, admin_id, value)
+    elif action == "delete_confirm":
+        await _delete_confirmation_callback(callback, admin_id, value)
+    else:
+        await _contact_callback(callback, admin_id, action, value)
+
+
+async def _cleanup_callback(callback: dict[str, Any], admin_id: int, value: str) -> None:
+    callback_id = callback["id"]
+    if not is_owner(admin_id):
+        await answer_callback_query(callback_id, "僅負責人可刪除所有會話")
+        return
+    if value == "all":
+        clear_admin_state(admin_id)
+        try:
+            token, count = await asyncio.to_thread(conversation_repository.prepare_cleanup, DB_PATH, admin_id)
+        except ValueError as exc:
+            await answer_callback_query(callback_id, str(exc))
+            return
+        if not count:
+            await answer_callback_query(callback_id, "目前沒有可刪除的會話")
+            await show_conversation_queue(admin_id, "all", callback=callback)
+            return
+        await answer_callback_query(callback_id)
+        await present_admin_view(
+            admin_id, f"<b>刪除所有會話？</b>\n\n目前列出的 {count} 個會話將從所有管理員的列表移除，"
+            "並退出相應的持續回覆。\n\n<b>保留的內容</b>\n聊天記錄、原生 Reply 對應與 Telegram 訊息都會保留，"
+            "不會解除封鎖或刪除暫存留言。\n\n<b>留言保護</b>\n確認期間新增、收到新留言或編輯的會話不會被刪除；"
+            "已移除的會話在對方再次留言後會恢復。\n\n確認有效期為 3 分鐘。",
+            inline_keyboard([[("確認刪除所有會話", f"cleanup:confirm:{token}", "danger")],
+                             [("保留所有會話", f"cleanup:cancel:{token}")],
+                             [("返回所有會話", "queue:all:1")]]), callback,
+        )
+        return
+    operation, _, token = value.partition(":")
+    if (operation not in {"confirm", "cancel"} or not token.isascii() or len(token) != 16
+            or any(not (char.isalnum() or char in "-_") for char in token)):
+        await answer_callback_query(callback_id, "確認資料無效")
+        return
+    result = await asyncio.to_thread(conversation_repository.finish_cleanup, DB_PATH, admin_id, token,
+                                     cancel=operation == "cancel")
+    if result.status == "archived":
+        notice = f"已移除 {result.archived} 個會話；保留 {result.preserved} 個新增或更新的會話。聊天記錄未刪除。"
+    elif result.status == "canceled":
+        notice = "已取消，所有會話與未讀狀態都保留。"
+    else:
+        await answer_callback_query(callback_id, "確認已使用、過期或失效，未刪除任何會話")
+        return
+    await answer_callback_query(callback_id, "會話整理完成" if result.status == "archived" else "已取消")
+    await show_conversation_queue(admin_id, "all", callback=callback, notice=notice)
+
+
+async def _navigation_callback(callback: dict[str, Any], admin_id: int, action: str, value: str) -> None:
+    callback_id = callback["id"]
     if action == "settings":
         parts = value.split(":")
         if parts == ["panel"]:
@@ -1897,133 +1910,104 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
             clear_admin_state(admin_id)
             await answer_callback_query(callback_id)
             await show_admin_dashboard(admin_id, callback)
-        elif value == "users" or value.startswith("users:"):
-            page = parse_callback_page(value.partition(":")[2] or None)
-            if page is None:
-                await answer_callback_query(callback_id, "頁碼無效")
-                return
-            clear_admin_state(admin_id)
+        else:
+            await answer_callback_query(callback_id, "頁面無效")
+        return
+
+    queue_name, _, raw_page = value.partition(":")
+    page = parse_callback_page(raw_page or None)
+    if page is None:
+        await answer_callback_query(callback_id, "頁碼無效")
+        return
+    if queue_name not in QUEUE_LABELS and not (action in {"read_all", "refresh"} and queue_name == "dashboard" and page == 1):
+        await answer_callback_query(callback_id, "該列表已更新，請返回首頁")
+        return
+    notice = ""
+    if queue_name != "dashboard":
+        clear_admin_state(admin_id)
+    if action == "read_all":
+        count = await asyncio.to_thread(conversation_repository.mark_all_read, DB_PATH)
+        add_admin_audit(admin_id, "mark_all_read", details=f"conversations={count}")
+        notice = ui.all_read_notice(count)
+        await answer_callback_query(callback_id, notice)
+    else:
+        if action == "refresh":
+            await answer_callback_query(callback_id, "正在重新整理；沒有新內容時畫面保持不變")
+        else:
             await answer_callback_query(callback_id)
-            await show_conversation_queue(admin_id, "all", page, callback)
-        else:
-            await answer_callback_query(callback_id, "頁面無效")
+    if queue_name == "dashboard":
+        await show_admin_dashboard(admin_id, callback, preserve_reply=True, notice=notice)
+    else:
+        await show_conversation_queue(admin_id, queue_name, page, callback, notice=notice)
+
+
+async def _read_callback(callback: dict[str, Any], admin_id: int, value: str) -> None:
+    callback_id = callback["id"]
+    parts = value.split(":")
+    if (len(parts) not in {2, 4}
+            or any(not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts[:2])
+            or (len(parts) == 4 and (parts[2] not in CONTACT_CONTEXTS or parse_callback_page(parts[3]) is None))):
+        await answer_callback_query(callback_id, "參數無效")
         return
-    if action in {"queue", "read_all", "refresh"}:
-        queue_name, _, raw_page = value.partition(":")
-        page = parse_callback_page(raw_page or None)
-        if page is None:
-            await answer_callback_query(callback_id, "頁碼無效")
-            return
-        if queue_name not in QUEUE_LABELS and not (action in {"read_all", "refresh"} and queue_name == "dashboard" and page == 1):
-            await answer_callback_query(callback_id, "該列表已更新，請返回首頁")
-            return
-        notice = ""
-        if action == "read_all":
-            if queue_name != "dashboard":
-                clear_admin_state(admin_id)
-            count = conversation_repository.mark_all_read(DB_PATH)
-            add_admin_audit(admin_id, "mark_all_read", details=f"conversations={count}")
-            notice = ui.all_read_notice(count)
-            await answer_callback_query(callback_id, notice)
-        else:
-            if queue_name != "dashboard":
-                clear_admin_state(admin_id)
-            if action == "refresh":
-                await answer_callback_query(callback_id, "正在重新整理；沒有新內容時畫面保持不變")
-            else:
-                await answer_callback_query(callback_id)
-        if queue_name == "dashboard":
-            await show_admin_dashboard(admin_id, callback, preserve_reply=True, notice=notice)
-        else:
-            await show_conversation_queue(admin_id, queue_name, page, callback, notice=notice)
+    chat_id, through = int(parts[0]), int(parts[1])
+    row = get_conversation(chat_id)
+    message_id = callback["message"].get("message_id")
+    link = get_message_link(admin_id, message_id) if isinstance(message_id, int) else None
+    if (not row or through > int(row["last_inbound_seq"])
+            or (link and int(link["user_chat_id"]) != chat_id)):
+        await answer_callback_query(callback_id, "留言對應關係已變更，未更新閱讀狀態")
         return
-    if action in {"user", "contact", "reply_start", "reply_end"}:
-        context = parse_contact_context(value)
-        if context is None or len(value.split(":")) != 3:
-            await answer_callback_query(callback_id, "頁面無效")
-            return
-        chat_id, queue_name, page = context
-        if not user_repository.get(DB_PATH, chat_id) and not is_blacklisted(chat_id):
-            await answer_callback_query(callback_id, "聯絡人不存在")
-            return
-        if action == "reply_start" and is_blacklisted(chat_id):
-            await answer_callback_query(callback_id, "請先解除封鎖")
-            return
-        if action == "reply_end" and clear_admin_state(admin_id, expected_target_chat_id=chat_id) is None:
-            await answer_callback_query(callback_id, "這不是目前的回覆對象，未變更其他會話")
-            return
+    conversation_repository.mark_read(DB_PATH, chat_id, through)
+    await answer_callback_query(callback_id, "已將這批留言標為已讀，之後的新留言不受影響")
+    if link:
+        updated = await edit_message_reply_markup(admin_id, message_id, admin_user_keyboard(chat_id, admin_id, read_through_seq=through))
+        if not updated:
+            await send_message(admin_id, "閱讀狀態已更新，但原按鈕暫時無法更新。可重新整理留言中心確認。",
+                               reply_markup=admin_dashboard_keyboard(admin_id))
+    else:
+        queue_name, page = (parts[2], int(parts[3])) if len(parts) == 4 else ("all", 1)
         if get_admin_state(admin_id) not in {None, chat_id}:
-            clear_admin_state(admin_id)
-        await answer_callback_query(callback_id)
-        await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page,
-                           activate_reply=action == "reply_start", mark_seen=action != "reply_end")
-        return
-    if action == "read":
-        parts = value.split(":")
-        if (len(parts) not in {2, 4}
-                or any(not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts[:2])
-                or (len(parts) == 4 and (parts[2] not in CONTACT_CONTEXTS or parse_callback_page(parts[3]) is None))):
-            await answer_callback_query(callback_id, "參數無效")
-            return
-        chat_id, through = int(parts[0]), int(parts[1])
-        row = get_conversation(chat_id)
-        message_id = callback["message"].get("message_id")
-        link = get_message_link(admin_id, message_id) if isinstance(message_id, int) else None
-        if (not row or through > int(row["last_inbound_seq"])
-                or (link and int(link["user_chat_id"]) != chat_id)):
-            await answer_callback_query(callback_id, "留言對應關係已變更，未更新閱讀狀態")
-            return
-        conversation_repository.mark_read(DB_PATH, chat_id, through)
-        await answer_callback_query(callback_id, "已將這批留言標為已讀，之後的新留言不受影響")
-        if link:
-            updated = await edit_message_reply_markup(admin_id, message_id, admin_user_keyboard(chat_id, admin_id, read_through_seq=through))
-            if not updated:
-                await send_message(admin_id, "閱讀狀態已更新，但原按鈕暫時無法更新。可重新整理留言中心確認。",
-                                   reply_markup=admin_dashboard_keyboard(admin_id))
+            await show_admin_dashboard(admin_id, callback, preserve_reply=True,
+                                       notice="已更新這批留言的閱讀狀態，目前的持續回覆對象未變更。")
         else:
-            queue_name, page = (parts[2], int(parts[3])) if len(parts) == 4 else ("all", 1)
-            if get_admin_state(admin_id) not in {None, chat_id}:
-                await show_admin_dashboard(admin_id, callback, preserve_reply=True,
-                                           notice="已更新這批留言的閱讀狀態，目前的持續回覆對象未變更。")
-            else:
-                await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page, mark_seen=False)
+            await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page, mark_seen=False)
+
+
+async def _delete_confirmation_callback(callback: dict[str, Any], admin_id: int, value: str) -> None:
+    callback_id = callback["id"]
+    raw_id, _, revision = value.partition(":")
+    if revision.isascii() and revision.isdigit():
+        await answer_callback_query(callback_id, "此確認已失效，請重新打開刪除確認")
         return
-    if action == "delete_confirm":
-        raw_id, _, revision = value.partition(":")
-        if revision.isascii() and revision.isdigit():
-            await answer_callback_query(callback_id, "此確認已失效，請重新打開刪除確認")
-            return
-        parts = (raw_id, revision.removeprefix("r"))
-        if not revision.startswith("r") or any(
-            not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts
-        ):
-            await answer_callback_query(callback_id, "參數無效")
-            return
-        chat_id, expected_revision = map(int, parts)
-        result = conversation_repository.archive(DB_PATH, chat_id, expected_revision)
-        if result == "changed":
-            await answer_callback_query(callback_id, "有新留言或編輯，未刪除會話")
-            await present_admin_view(
-                admin_id, "<b>會話已更新</b>\n\n確認期間收到了新留言或編輯，本次未刪除，也未變更已讀狀態。",
-                inline_keyboard([[("查看新留言", f"detail:{chat_id}")], [("返回聊天", "queue:all:1")]]), callback,
-            )
-        elif result == "archived":
-            add_admin_audit(admin_id, "conversation_archive", chat_id)
-            await answer_callback_query(callback_id, "會話已從列表移除")
-            await show_conversation_queue(admin_id, "all", callback=callback)
-        else:
-            await answer_callback_query(callback_id, "會話不存在或已更新")
+    parts = (raw_id, revision.removeprefix("r"))
+    if not revision.startswith("r") or any(
+        not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts
+    ):
+        await answer_callback_query(callback_id, "參數無效")
         return
-    if action == "delivery_retry":
-        if not is_owner(admin_id) or not value.isascii() or not value.isdigit() or len(value) > 18:
-            await answer_callback_query(callback_id, "無權限或參數無效")
-            return
-        status = retry_admin_delivery(int(value))
-        if status == "pending" and admin_delivery_wakeup:
-            admin_delivery_wakeup.set()
-        await answer_callback_query(callback_id, "已重新排隊" if status == "pending" else "目前不能重試")
-        return
+    chat_id, expected_revision = map(int, parts)
+    result = conversation_repository.archive(DB_PATH, chat_id, expected_revision)
+    if result == "changed":
+        await answer_callback_query(callback_id, "有新留言或編輯，未刪除會話")
+        await present_admin_view(
+            admin_id, "<b>會話已更新</b>\n\n確認期間收到了新留言或編輯，本次未刪除，也未變更已讀狀態。",
+            inline_keyboard([[("查看新留言", f"detail:{chat_id}")], [("返回聊天", "queue:all:1")]]), callback,
+        )
+    elif result == "archived":
+        add_admin_audit(admin_id, "conversation_archive", chat_id)
+        await answer_callback_query(callback_id, "會話已從列表移除")
+        await show_conversation_queue(admin_id, "all", callback=callback)
+    else:
+        await answer_callback_query(callback_id, "會話不存在或已更新")
+
+
+async def _contact_callback(callback: dict[str, Any], admin_id: int, action: str, value: str) -> None:
+    callback_id = callback["id"]
     context = parse_contact_context(value)
+    contextual = action in {"user", "contact", "reply_start", "reply_end"}
+    if contextual and (context is None or len(value.split(":")) != 3):
+        await answer_callback_query(callback_id, "頁面無效")
+        return
     if context is None:
         await answer_callback_query(callback_id, "參數無效")
         return
@@ -2035,15 +2019,21 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
     if not user_repository.get(DB_PATH, chat_id) and not is_blacklisted(chat_id):
         await answer_callback_query(callback_id, "聯絡人不存在")
         return
-    if action in {"reply", "detail"}:
-        if action == "reply" and is_blacklisted(chat_id):
+    if contextual or action in {"reply", "detail"}:
+        activate = action in {"reply", "reply_start"}
+        if activate and is_blacklisted(chat_id):
             await answer_callback_query(callback_id, "請先解除封鎖")
+            return
+        if action == "reply_end" and clear_admin_state(admin_id, expected_target_chat_id=chat_id) is None:
+            await answer_callback_query(callback_id, "這不是目前的回覆對象，未變更其他會話")
             return
         if get_admin_state(admin_id) not in {None, chat_id}:
             clear_admin_state(admin_id)
         await answer_callback_query(callback_id)
-        await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page, activate_reply=action == "reply")
-    elif action == "cancel":
+        await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page,
+                           activate_reply=activate, mark_seen=action != "reply_end")
+        return
+    if action == "cancel":
         cleared = clear_admin_state(admin_id, expected_target_chat_id=chat_id)
         await answer_callback_query(callback_id, "已退出回覆" if cleared is not None else "這不是目前回覆會話")
         if cleared is not None:
@@ -2127,7 +2117,7 @@ async def read_limited_request_body(request: Request, max_bytes: int) -> bytes:
 @app.get("/healthz")
 async def healthz() -> dict[str, str | bool]:
     try:
-        db_fetchone("SELECT 1 AS ok")
+        await asyncio.to_thread(db_fetchone, "SELECT 1 AS ok")
     except Exception as exc:
         raise HTTPException(status_code=503, detail="db unavailable") from exc
     if admin_delivery_worker_task is None or admin_delivery_worker_task.done():
@@ -2137,8 +2127,11 @@ async def healthz() -> dict[str, str | bool]:
         )
     if moderation_worker_task is None or moderation_worker_task.done():
         raise HTTPException(status_code=503, detail="moderation worker unavailable")
+    if DB_BACKUP_ENABLED and (backup_task is None or backup_task.done()):
+        raise HTTPException(status_code=503, detail="backup worker unavailable")
     return {
         "ok": True,
+        "backup_task": "ok" if DB_BACKUP_ENABLED else "disabled",
         "version": APP_VERSION,
         "moderation_worker": "ok",
         "db": "ok",
@@ -2176,15 +2169,31 @@ async def telegram_webhook(
     update_id = update.get("update_id")
     if not isinstance(update_id, int) or isinstance(update_id, bool):
         raise HTTPException(status_code=400, detail="invalid update ID")
-    claim_status = claim_update(update_id)
+    event = update.get("callback_query") or update.get("message") or update.get("edited_message")
+    sender = event.get("from") if isinstance(event, dict) else None
+    sender_id = sender.get("id") if isinstance(sender, dict) else None
+    if isinstance(sender_id, int):
+        # Let the existing busy-panel guard acknowledge repeated refresh taps immediately.
+        ui_lock = admin_ui_locks.get(sender_id)
+        if (update.get("callback_query") and ui_lock is not None and ui_lock.locked()
+                and is_admin(sender_id) and is_private_callback(event)
+                and str(event.get("data", "")).startswith(("refresh:", "queue:", "contact:"))):
+            return await process_update(update_id, update, busy_refresh=True)
+        async with sender_locks.setdefault(sender_id, asyncio.Lock()):
+            return await process_update(update_id, update)
+    return await process_update(update_id, update)
+
+
+async def process_update(update_id: int, update: dict[str, Any], *, busy_refresh: bool = False) -> dict[str, bool]:
+    claim_status = await asyncio.to_thread(claim_update, update_id)
     if claim_status == "done":
         return {"ok": True}
     if claim_status == "processing":
         raise HTTPException(status_code=503, detail="update is already processing")
-    claimed = True
-
     try:
-        if "callback_query" in update:
+        if busy_refresh:
+            await answer_callback_query(update["callback_query"]["id"], "上一項操作仍在處理，請稍後再重新整理")
+        elif "callback_query" in update:
             await handle_callback(update["callback_query"])
         else:
             edited = "edited_message" in update
@@ -2194,7 +2203,7 @@ async def telegram_webhook(
                 from_id = int(message["from"]["id"])
                 if is_admin(from_id):
                     if edited:
-                        await get_ai_settings_controller().message(message, edited=True)
+                        await handle_admin_edit(message)
                     else:
                         await handle_admin_message(message, update_id)
                 elif edited:
@@ -2202,12 +2211,10 @@ async def telegram_webhook(
                 else:
                     await handle_user_message(message, update_id)
 
-        if claimed:
-            finish_update(update_id)
+        await asyncio.to_thread(finish_update, update_id)
         return {"ok": True}
     except Exception as exc:
-        if claimed:
-            with contextlib.suppress(Exception):
-                fail_update(update_id, str(exc))
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(fail_update, update_id, str(exc))
         logger.exception("Webhook update processing failed update_id=%s", update_id)
         raise HTTPException(status_code=500, detail="update processing failed") from exc

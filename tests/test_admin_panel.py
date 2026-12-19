@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 
 import httpx
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -115,6 +116,13 @@ class AdminPanelTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.headers["cache-control"], "no-store")
             self.assertIn("default-src 'none'", response.headers["content-security-policy"])
+            self.assertIn("https://web.telegram.org https://*.web.telegram.org;", response.headers["content-security-policy"])
+            if suffix.endswith(".css"):
+                for key in ("bg", "secondary-bg", "text", "hint", "button"):
+                    self.assertIn(f"var(--tg-theme-{key}-color,", response.text)
+            if suffix.endswith(".js"):
+                for token in ("themeChanged", "app?.expand", "無法封鎖管理員帳號", "找不到該聯絡人"):
+                    self.assertIn(token, response.text)
             self.assertNotIn(TEST_BOT_TOKEN, response.text)
         self.assertEqual((await self.client.get(ADMIN_PANEL_PATH + "/assets/unknown")).status_code, 404)
 

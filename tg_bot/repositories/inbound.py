@@ -27,6 +27,8 @@ def persist_event(
     with context as conn:
         if connection is None:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM blacklists WHERE chat_id=?", (chat_id,)).fetchone():
+                return False
         claimed = conn.execute(
             """
             INSERT OR IGNORE INTO inbound_events (

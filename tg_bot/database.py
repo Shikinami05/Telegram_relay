@@ -243,6 +243,8 @@ def initialize(db_path: Path) -> None:
         )
 
         ensure_column(conn, "message_logs", "telegram_message_id", "INTEGER")
+        ensure_column(conn, "user_rate_limits", "media_group_id", "TEXT")
+        ensure_column(conn, "user_rate_limits", "media_group_at", "INTEGER")
         ensure_column(conn, "moderation_jobs", "version_at", "INTEGER NOT NULL DEFAULT 0")
         for column in ("provider", "model", "verdict"):
             ensure_column(conn, "moderation_jobs", column, "TEXT NOT NULL DEFAULT ''")
@@ -321,6 +323,14 @@ def initialize(db_path: Path) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_conversations_inbox "
             "ON conversations(status, unread_count, last_user_message_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_archived_unread "
+            "ON conversations(archived_at, unread_count, last_user_message_at)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_admin_deliveries_admin_message "
+            "ON admin_deliveries(admin_chat_id, admin_message_id)"
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_admin_audit_logs_created "

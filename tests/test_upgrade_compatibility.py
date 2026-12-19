@@ -95,6 +95,8 @@ BACKUP_HELPER=fake_backup
 PREVIOUS_COMMIT=old
 PREVIOUS_BRANCH=
 PREVIOUS_VERSION=1.10.0
+STAGE_DIR=stage
+DEPENDENCIES_TOUCHED=${5:-true}
 DATABASE_EXISTED=true
 ROLLBACK_DB=backup.db
 SERVICE_TRANSITION_STARTED=$1
@@ -116,6 +118,8 @@ wait_for_health() { printf 'health:%s\\n' "$1"; }
 : > backup.db
 """ + rollback + "\nrollback_update\n"
         for args, code, expected in (
+            (("true", "true", "true", "true", "false"), 0,
+             ["systemctl:stop", "git", "restore", "restore-service", "systemctl:daemon-reload", "systemctl:start", "health:1.10.0"]),
             (("false", "false", "true", "true"), 0, ["git", "pip", "health:1.10.0"]),
             (("true", "false", "true", "true"), 0,
              ["systemctl:stop", "git", "pip", "restore-service", "systemctl:daemon-reload", "systemctl:start", "health:1.10.0"]),
@@ -131,6 +135,74 @@ wait_for_health() { printf 'health:%s\\n' "$1"; }
                                         cwd=directory, capture_output=True, text=True, timeout=30)
                 self.assertEqual(result.returncode, code, result.stderr)
                 self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_preflight_unchanged_requirements_skip_pip_and_strip_inherited_settings(self):
+        script = (PROJECT_DIR / "scripts/update.sh").read_text(encoding="utf-8")
+        fragment = script[script.index('TEST_PYTHON="$PYTHON_BIN"'):script.index('cd "$PROJECT_DIR"')]
+        probe = """
+set -eu
+PROJECT_DIR=..
+APP_USER=test
+STAGE_DIR="$PWD"
+PYTHON_BIN=python
+runuser() {
+    shift 3
+    if [[ "$1" == env ]]; then
+        env -i "${@:3:6}" env
+    elif [[ "$*" == *" -m pip "* ]]; then
+        echo pip
+    fi
+}
+""" + fragment
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / "stage"
+            stage.mkdir()
+            (root / "requirements.txt").write_text("same", encoding="ascii")
+            for requirements, pip_calls in (("same", 0), ("different", 3)):
+                (stage / "requirements.txt").write_text(requirements, encoding="ascii")
+                result = subprocess.run([self.bash(), "--noprofile", "--norc", "-c", probe],
+                                        cwd=stage, capture_output=True, text=True, timeout=30,
+                                        env={**os.environ, "AI_API_KEY": "synthetic-should-not-leak"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines().count("pip"), pip_calls)
+                self.assertIn("TG_BOT_SKIP_DOTENV=1", result.stdout)
+                self.assertNotIn("synthetic-should-not-leak", result.stdout)
+
+    def test_cli_failure_does_not_rearm_database_restore(self):
+        script = (PROJECT_DIR / "scripts/update.sh").read_text(encoding="utf-8")
+        fragment = script[script.index('if ! wait_for_health "$TARGET_VERSION"'):script.index('if ! runuser', script.index('/usr/local/bin/tg-bot'))]
+        probe = """
+set -eu
+TARGET_VERSION=1.0.0
+PROJECT_DIR=.
+ROLLBACK_ARMED=true
+trap 'echo "$ROLLBACK_ARMED"' EXIT
+wait_for_health() { return 0; }
+install() { return 1; }
+""" + fragment
+        result = subprocess.run([self.bash(), "--noprofile", "--norc", "-c", probe],
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "false")
+
+    def test_nginx_webhook_env_replacement_is_atomic_and_private(self):
+        script = (PROJECT_DIR / "scripts/configure-nginx.sh").read_text(encoding="utf-8")
+        fragment = script.split("<<'UPDATE_ENV'\n", 1)[1].split("\nUPDATE_ENV", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            old = "BOT_TOKEN=test\nWEBHOOK_URL=https://old.example\n"
+            path.write_bytes(old.encode())
+            url = "https://test.example:8443/tg/webhook"
+            for fail in (True, False):
+                probe = ("mv() { return 1; }\n" if fail else "") + fragment
+                result = subprocess.run([self.bash(), "--noprofile", "--norc", "-c", probe, "test", ".env", url],
+                                        cwd=directory, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode == 0, not fail, result.stderr)
+                self.assertEqual(path.read_text(), old if fail else "BOT_TOKEN=test\nWEBHOOK_URL=" + url + "\n")
+                self.assertEqual(list(path.parent.glob(".env.*")), [])
+                if not fail and os.name == "posix":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_health_check_requires_the_expected_running_version(self) -> None:
         common = (PROJECT_DIR / "scripts/common.sh").read_text(encoding="utf-8")

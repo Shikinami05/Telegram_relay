@@ -61,11 +61,12 @@ cd "$PROJECT_DIR"
 "$PYTHON_BIN" -m py_compile \
     app.py scripts/manage_webhook.py scripts/manage_backup.py \
     scripts/manage_moderation.py
-"$PYTHON_BIN" -m unittest discover -s tests -v
-bash -n scripts/*.sh
+env -i HOME="$HOME" PATH="$PATH" LANG=C.UTF-8 TG_BOT_SKIP_DOTENV=1 \
+    BOT_TOKEN=test-token WEBHOOK_SECRET=test-secret ADMIN_IDS=1,2 \
+    "$PYTHON_BIN" -m unittest discover -s tests -v
+for file in scripts/*.sh; do bash -n "$file"; done
 bash tests/test_scripts.sh
 
 git tag -a "$release_tag" -m "Release $release_tag"
 git push origin "$release_tag"
 echo "Tag $release_tag pushed. GitHub Release creation is handled by Actions."
-

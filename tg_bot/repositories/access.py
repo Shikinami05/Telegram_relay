@@ -5,76 +5,57 @@ from pathlib import Path
 from tg_bot import database
 
 
+ALBUM_WINDOW_SECONDS = 15
+
+
 def check_rate_limit(
-    db_path: Path,
-    chat_id: int,
-    limit_count: int,
-    window_seconds: int,
-    cooldown_seconds: int,
-    now: int | None = None,
+    db_path: Path, chat_id: int, limit_count: int, window_seconds: int,
+    cooldown_seconds: int, now: int | None = None,
 ) -> tuple[bool, bool, int]:
-    current_time = int(time.time()) if now is None else now
+    return check_message_rate_limit(
+        db_path, chat_id, limit_count, window_seconds, cooldown_seconds, now=now
+    )[:3]
+
+
+def check_message_rate_limit(
+    db_path: Path, chat_id: int, limit_count: int, window_seconds: int,
+    cooldown_seconds: int, media_group_id: str | None = None, *, now: int | None = None,
+) -> tuple[bool, bool, int, bool]:
+    """Return allowed, notify cooldown, seconds remaining, send receipt."""
+    now = int(time.time()) if now is None else now
     with database.connect(db_path) as conn:
+        # Claim the first album item in the same transaction as the rate slot.
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """
-            SELECT window_started_at, message_count, blocked_until
-            FROM user_rate_limits
-            WHERE chat_id = ?
-            """,
-            (chat_id,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM user_rate_limits WHERE chat_id=?", (chat_id,)).fetchone()
+        if row and row["blocked_until"] > now:
+            return False, False, row["blocked_until"] - now, False
+        if (row and media_group_id and row["media_group_id"] == media_group_id
+                and row["media_group_at"] is not None and 0 <= now - row["media_group_at"] < ALBUM_WINDOW_SECONDS):
+            return True, False, 0, False
 
-        if not row:
+        reset = not row or now - row["window_started_at"] >= window_seconds
+        started = now if reset else row["window_started_at"]
+        count = 1 if reset else row["message_count"] + 1
+        if count > limit_count:
             conn.execute(
-                """
-                INSERT INTO user_rate_limits (
-                    chat_id, window_started_at, message_count, blocked_until
-                ) VALUES (?, ?, 1, 0)
-                """,
-                (chat_id, current_time),
+                "UPDATE user_rate_limits SET message_count=?, blocked_until=?, last_notified_at=?, "
+                "media_group_id=NULL, media_group_at=NULL WHERE chat_id=?",
+                (count, now + cooldown_seconds, now, chat_id),
             )
             conn.commit()
-            return True, False, 0
-
-        blocked_until = int(row["blocked_until"])
-        if blocked_until > current_time:
-            conn.commit()
-            return False, False, blocked_until - current_time
-
-        window_started_at = int(row["window_started_at"])
-        if current_time - window_started_at >= window_seconds:
-            conn.execute(
-                """
-                UPDATE user_rate_limits
-                SET window_started_at = ?, message_count = 1, blocked_until = 0
-                WHERE chat_id = ?
-                """,
-                (current_time, chat_id),
-            )
-            conn.commit()
-            return True, False, 0
-
-        message_count = int(row["message_count"]) + 1
-        if message_count > limit_count:
-            blocked_until = current_time + cooldown_seconds
-            conn.execute(
-                """
-                UPDATE user_rate_limits
-                SET message_count = ?, blocked_until = ?, last_notified_at = ?
-                WHERE chat_id = ?
-                """,
-                (message_count, blocked_until, current_time, chat_id),
-            )
-            conn.commit()
-            return False, True, cooldown_seconds
+            return False, True, cooldown_seconds, False
 
         conn.execute(
-            "UPDATE user_rate_limits SET message_count = ? WHERE chat_id = ?",
-            (message_count, chat_id),
+            """INSERT INTO user_rate_limits
+               (chat_id, window_started_at, message_count, blocked_until, media_group_id, media_group_at)
+               VALUES (?, ?, ?, 0, ?, ?)
+               ON CONFLICT(chat_id) DO UPDATE SET window_started_at=excluded.window_started_at,
+                   message_count=excluded.message_count, blocked_until=0,
+                   media_group_id=excluded.media_group_id, media_group_at=excluded.media_group_at""",
+            (chat_id, started, count, media_group_id, now if media_group_id else None),
         )
         conn.commit()
-        return True, False, 0
+        return True, False, 0, True
 
 
 def is_blacklisted(db_path: Path, chat_id: int) -> bool:

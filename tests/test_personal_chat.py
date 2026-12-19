@@ -1,6 +1,7 @@
 import asyncio
 import os
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -64,6 +66,58 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         moderation.enqueue(self.db, update, user, message["message_id"], snapshot(message), text, False)
         return moderation.claim_next(self.db)
 
+    async def test_admin_commands_do_not_consume_paths_or_media_captions(self):
+        self.receive()
+        app.add_message_link(50, 10, 1, 700, "user_to_admin", "notification")
+        app.set_admin_state(1, 50)
+        outgoing = AsyncMock(side_effect=[TelegramSendResult(True, message_id=i) for i in range(800, 804)])
+        with patch.object(app, "copy_message", outgoing):
+            for i, (native, caption) in enumerate(((True, ""), (False, ""), (True, "/ai"), (False, "/cancel"))):
+                message = self.message(1, 701 + i, "/etc/nginx/sites-available/tg-bot")
+                if native:
+                    message["reply_to_message"] = {"message_id": 700}
+                if caption:
+                    del message["text"]
+                    message.update(photo=[{"file_id": "media"}], caption=caption)
+                await app.handle_admin_message(message, 200 + i)
+                outgoing.assert_awaited_with(50, 1, 701 + i)
+            for i, command in enumerate(("/myid@BotName", "/broadcast retired", "/unknown")):
+                await app.handle_admin_message(self.message(1, 710 + i, command), 210 + i)
+            self.assertEqual(outgoing.await_count, 4)
+            self.assertEqual(app.get_admin_state(1), 50)
+            self.assertIn("未知管理員指令", self.send.await_args.args[1])
+
+    async def test_only_edited_outgoing_replies_get_correction_notice(self):
+        self.receive()
+        app.add_message_link(50, 10, 1, 700, "user_to_admin", "notification")
+        with patch.object(app, "copy_message", AsyncMock(return_value=TelegramSendResult(True, message_id=800))) as copy:
+            await app.handle_admin_message(self.message(1, 701, "hello", reply_to_message={"message_id": 700}), 200)
+            self.send.reset_mock()
+            for author, mid in ((1, 700), (1, 702), (2, 701)):
+                await app.handle_admin_edit(self.message(author, mid, "edit"))
+            for chat in ({"id": 2, "type": "private"}, {"id": -1, "type": "group"}):
+                await app.handle_admin_edit(self.message(1, 701, "edit", chat=chat))
+            self.send.assert_not_awaited()
+            await app.process_update(201, {"edited_message": self.message(1, 701, "correction")})
+            self.send.assert_awaited_once_with(1, "目前不支援同步修改已傳送給對方的訊息，請重新傳送更正內容")
+            self.send.reset_mock()
+            await app.handle_admin_edit(self.message(1, 701, "sk-synthetic-secret"))
+            self.telegram.assert_awaited_with("deleteMessage", {"chat_id": 1, "message_id": 701})
+            self.assertNotIn("重新傳送更正", self.send.await_args.args[1])
+            copy.assert_awaited_once()
+
+    async def test_no_empty_writes_for_pending_config_lookup(self):
+        with database.connect(self.db) as conn, patch.object(database, "connect", return_value=conn):
+            statements = []
+            conn.set_trace_callback(statements.append)
+            self.assertIsNone(moderation.pending_config_input(self.db, 1))
+            moderation.begin_config_input(self.db, 1, 600, "key")
+            statements.clear()
+            self.assertIsNone(moderation.pending_config_input(self.db, 2))
+            self.assertEqual(moderation.pending_config_input(self.db, 1)["prompt_id"], 600)
+            self.assertEqual(len(statements), 2)
+            self.assertTrue(all(sql.startswith("SELECT") for sql in statements))
+
     async def test_expired_config_allows_native_reply_but_protects_secrets_and_old_prompt(self):
         self.receive()
         delivery = deliveries.claim_next_admin(self.db)
@@ -113,6 +167,46 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conversations.mark_all_read(self.db), 0)
         self.assertEqual(conversations.get(self.db, 60)["unread_count"], 1)
         self.assertEqual(conversations.get(self.db, 70)["unread_count"], 0)
+
+    async def test_slow_sqlite_write_preserves_sender_order_without_stalling_other_chats(self):
+        loop = asyncio.get_running_loop()
+        entered, release = asyncio.Event(), threading.Event()
+        persist = app.persist_user_event
+        calls = []
+
+        def slow_write(update_id, *args, **kwargs):
+            self.assertNotEqual(threading.get_ident(), event_loop_thread)
+            if update_id == 100:
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(timeout=5):
+                    raise AssertionError("SQLite blocked the event loop")
+            calls.append(update_id)
+            return persist(update_id, *args, **kwargs)
+
+        event_loop_thread = threading.get_ident()
+        with patch.object(app, "SETTINGS", replace(self.settings, spam_rules_enabled=False)), \
+             patch.object(app, "persist_user_event", side_effect=slow_write):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.app), base_url="http://test") as client:
+                async def post(update_id, user, edited=False):
+                    return await client.post(
+                        "/tg/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": app.WEBHOOK_SECRET},
+                        json={"update_id": update_id, "edited_message" if edited else "message":
+                              self.message(user=user, text=str(update_id))},
+                    )
+
+                tasks = [asyncio.create_task(post(100, 50))]
+                try:
+                    await asyncio.wait_for(entered.wait(), timeout=3)
+                    tasks.append(asyncio.create_task(post(101, 50, edited=True)))
+                    other = await asyncio.wait_for(post(102, 60), timeout=3)
+                    self.assertEqual(other.status_code, 200)
+                    self.assertEqual(calls, [102])
+                finally:
+                    release.set()
+                    results = await asyncio.gather(*tasks)
+                self.assertEqual([result.status_code for result in results], [200, 200])
+        self.assertEqual(calls, [102, 100, 101])
+        self.assertEqual([row["text"] for row in app.get_history(50)], ["101"])
 
     async def test_reply_completion_does_not_clear_a_new_arrival(self):
         self.receive()
@@ -230,15 +324,19 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
     async def test_removed_commands_and_old_buttons_cannot_execute_broadcasts(self):
         for command in ("/broadcast hello", "/broadcast_retry old", "/audit", "/takeover 50", "/reply 50 hello"):
             self.assertTrue(await app.handle_admin_command(1, command))
-        for data in ("broadcast_confirm:old", "broadcast_retry:old", "resolve:50", "reopen:50", "takeover:50"):
+        for data in ("broadcast_confirm:old", "broadcast_retry:old", "resolve:50", "reopen:50", "takeover:50", "close:50"):
             await app.handle_callback(self.callback(data))
+            self.assertIn("已移除", self.answer.await_args.args[1])
+        for data in ("admin:users", "admin:users:2"):
+            await app.handle_callback(self.callback(data))
+            self.assertEqual(self.answer.await_args.args[1], "頁面無效")
         self.telegram.assert_not_awaited()
         self.assertIsNone(database.fetchone(self.db, "SELECT 1 FROM sqlite_master WHERE name='pending_broadcasts'"))
 
     async def test_non_admin_cannot_read_or_block_or_change_settings(self):
         self.receive()
         for data in ("read:50:1", "read_all:all:1", "delete:50", "delete_confirm:50:1",
-                     "blacklist_confirm:50", "ai:rules_off", "settings:panel"):
+                     "blacklist_confirm:50", "ai:mode:off", "settings:panel"):
             await app.handle_callback(self.callback(data, admin=99))
             self.assertEqual(self.answer.await_args.args[1], "無權限")
         self.assertEqual(conversations.get(self.db, 50)["unread_count"], 1)
@@ -696,6 +794,51 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         spam_rules.replace_rules(self.db, "词语：.*")
         self.assertIsNone(spam_rules.check(self.db, "ordinary message"))
 
+    async def test_traditional_promotions_reports_and_original_text(self):
+        original = "幸運哈希開桌，首充有獎勵，進群領取額度"
+        for text in (original, "刷\u200b單日結，聯繫領取任務", "鏈上賭場，註冊送金，聯繫客服",
+                     "別信謠言！哈希競猜首充包賠", "騙局？幸運哈希，進群領取", "哈希竞猜是什么？私聊领取奖励",
+                     "怎么屏蔽？哈希竞猜首充送金，进群领取", "别信骗局，幸运哈希注册送金"):
+            self.assertIsNotNone(spam_rules.check_builtin(text), text)
+        for text in ("最近有人给我发哈希竞猜返佣广告，怎么屏蔽？", "這是舉報：" + original,
+                     "哈希競猜返佣是什麼意思？", "刷單日結騙局，請別信", "有人給我發" + original + "，如何舉報？"):
+            self.assertIsNone(spam_rules.check_builtin(text), text)
+        job = self.enqueue(original)
+        self.assertFalse(await process_job(self.db, job, None, self.settings, {1}))
+        row = moderation.get(self.db, 100)
+        self.assertEqual((row["summary"], row["verdict"]), (original, "spam"))
+        self.assertIn(original, row["snapshot"])
+
+    async def test_trust_requires_real_admin_reply_and_never_bypasses_explicit_rules(self):
+        settings = replace(self.settings, ai_moderation_enabled=True, ai_api_key="sk-test-key")
+        async def review(update, text, config=settings):
+            message = self.message(message_id=update, text=text)
+            moderation.enqueue(self.db, update, 50, update, snapshot(message), text, False)
+            return await process_job(self.db, moderation.claim_next(self.db), None, config, {1})
+
+        ad = "幸運哈希，進群領取獎勵"
+        with patch("tg_bot.services.moderation.classify", AsyncMock(side_effect=[
+            Verdict("allow", "chat"), Verdict("spam", "promotion")
+        ])) as classify:
+            self.assertTrue(await review(100, "你好"))
+            self.assertFalse(await review(101, ad))
+            self.assertEqual(classify.await_count, 2)
+            app.set_admin_state(1, 50)
+            with patch.object(app, "copy_message", AsyncMock(return_value=TelegramSendResult(True, message_id=800))):
+                await app.handle_admin_message(self.message(1, 701, "reply"), 200)
+            database.initialize(self.db)
+            self.assertTrue(await review(102, ad))
+            self.assertFalse(await review(103, ad, self.settings))
+            spam_rules.replace_rules(self.db, "詞語：進群領取")
+            self.assertFalse(await review(104, ad))
+            self.assertEqual(moderation.get(self.db, 104)["reason_code"], "custom_rule")
+            self.assertTrue(await review(105, ad, replace(settings, spam_rules_enabled=False)))
+            job = self.enqueue("hello", update=106)
+            app.blacklist_user(50, 1, "test")
+            self.assertFalse(await process_job(self.db, job, None, settings, {1}))
+            self.assertEqual(moderation.get(self.db, 106)["status"], "blocked")
+            self.assertEqual(classify.await_count, 2)
+
     async def test_local_rules_can_be_disabled_and_normal_chat_still_delivers(self):
         job = self.enqueue("哈希竞猜，注册送金")
         settings = replace(self.settings, spam_rules_enabled=False)
@@ -835,7 +978,7 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         controller = AISettingsController(lambda: self.db, lambda: env, lambda: self.settings,
             lambda settings: None, self.send, self.telegram, lambda admin: admin == 1,
             lambda admin: None, AsyncMock())
-        await controller.callback(2, "rules_off")
+        await controller.callback(2, "mode:off")
         self.assertNotIn("SPAM_RULES_ENABLED", env.read_text(encoding="utf-8"))
         await controller.callback(1, "rules_input", self.callback("ai:rules_input"))
         self.assertTrue(await controller.message(self.message(user=1, message_id=901, text="词语：出售成品号")))
@@ -850,7 +993,7 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         controller = AISettingsController(lambda: self.db, lambda: env, lambda: self.settings,
             applied.append, self.send, self.telegram, lambda admin: admin == 1,
             lambda admin: None, AsyncMock())
-        await controller.callback(1, "rules_off")
+        await controller.callback(1, "mode:off")
         self.assertFalse(applied[-1].spam_rules_enabled)
         values = dotenv_values(env)
         self.assertEqual(values["SPAM_RULES_ENABLED"], "false")

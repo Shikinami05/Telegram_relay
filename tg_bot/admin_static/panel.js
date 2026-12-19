@@ -3,6 +3,13 @@
 
   const byId = id => document.getElementById(id);
   const app = window.Telegram?.WebApp;
+  function syncTheme() {
+    document.documentElement.dataset.theme = app?.colorScheme ||
+      (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  }
+  syncTheme();
+  app?.onEvent?.("themeChanged", syncTheme);
+  app?.expand?.();
   const initData = app?.initData || "";
   const tabs = [...document.querySelectorAll("[data-tab]")];
   const list = byId("contacts");
@@ -88,6 +95,10 @@
       }
       if (response.status === 403) {
         deny("這個 Telegram 帳號沒有管理員權限。");
+        return null;
+      }
+      if (method !== "GET" && (response.status === 409 || response.status === 404)) {
+        setNotice(response.status === 409 ? "無法封鎖管理員帳號。" : "找不到該聯絡人。", true);
         return null;
       }
       if (!response.ok) throw new Error("Request failed");

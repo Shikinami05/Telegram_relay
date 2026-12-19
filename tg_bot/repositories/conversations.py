@@ -153,14 +153,6 @@ def clear_admin_state(
         return target_chat_id
 
 
-def clear_admin_states_for_target(db_path: Path, chat_id: int) -> None:
-    database.execute(
-        db_path,
-        "DELETE FROM admin_states WHERE target_chat_id = ?",
-        (chat_id,),
-    )
-
-
 def record_user_activity(
     db_path: Path,
     chat_id: int,

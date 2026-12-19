@@ -12,6 +12,7 @@ import httpx
 from dotenv import dotenv_values
 from fastapi.testclient import TestClient
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -19,6 +20,7 @@ os.environ.setdefault("ADMIN_IDS", "1,2")
 import app
 from scripts import manage_moderation
 from tg_bot import database
+from tg_bot.ai_providers import PROVIDERS
 from tg_bot.config import load_settings
 from tg_bot import moderation_config
 from tg_bot.repositories import moderation as repository
@@ -71,7 +73,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
             result = await service.classify(client, "sk-test-private", "deepseek-flash", "hello", 1)
         self.assertEqual(result.verdict, "allow")
         request = calls[0]
-        self.assertEqual(str(request.url), service.DEEPSEEK_URL)
+        self.assertEqual(str(request.url), PROVIDERS["deepseek"].base_url + "/chat/completions")
         payload = json.loads(request.content)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(payload["thinking"], {"type": "disabled"})
@@ -387,7 +389,8 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreviewed_text_copies_only_when_preview_loses_content_or_entities(self):
         cases = [
-            ("x" * 1700, [], False), ("x" * 1701, [], True), ("&" * 400, [], True),
+            ("x" * 1700, [], False), ("x" * 1701, [], True), ("&" * 400, [], False),
+            ("https://example.com", [{"type": "url", "offset": 0, "length": 19}], False),
             ("link", [{"type": "text_link", "offset": 0, "length": 4, "url": "https://example.com"}], True),
             ("bold", [{"type": "bold", "offset": 0, "length": 4}], True),
         ]
@@ -402,6 +405,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
                 app.complete_admin_delivery(notice, app.TelegramSendResult(True, message_id=300 + index))
                 content = app.claim_next_admin_delivery()
                 if not needs_copy:
+                    self.assertIn(text, app.html_to_plain_text(app.format_admin_delivery_message(notice)))
                     self.assertIsNone(content)
                     continue
                 with patch.object(app, "tg", AsyncMock(return_value={"ok": True, "result": {"message_id": 400 + index}})) as tg:
@@ -421,7 +425,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(repository.approve(self.db_path, 101, {1}, 1))
         rows = database.fetchall(self.db_path, "SELECT * FROM admin_deliveries WHERE update_id=101")
         self.assertEqual([row["delivery_kind"] for row in rows], ["notification"])
-        self.assertIn("poll", app.format_admin_delivery_message(rows[0]))
+        self.assertIn("[非文字訊息：投票]", app.format_admin_delivery_message(rows[0]))
 
     def test_reviewed_spoilers_keep_correct_method_caption_and_entities(self):
         for kind, method in (("photo", "sendPhoto"), ("video", "sendVideo"), ("animation", "sendAnimation")):
@@ -449,6 +453,23 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tg.await_args.args[1]["photo"], "old-file")
         self.assertEqual(app.get_message_link(1, 456)["user_chat_id"], 50)
 
+    async def test_concurrent_album_consumes_one_slot_and_gets_one_receipt_per_sender(self):
+        with patch.object(app, "USER_RATE_LIMIT_COUNT", 8), patch.object(app, "ADMIN_IDS", {1}), \
+             patch.object(app, "send_message", new_callable=AsyncMock) as send:
+            for user, review in ((50, True), (51, False)):
+                with patch.object(app, "AI_MODERATION_ENABLED", review), \
+                     patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)):
+                    await asyncio.gather(*(app.handle_user_message(
+                        self.message(user, i, None, photo=[{"file_id": str(i)}], media_group_id="same"),
+                        user * 100 + i) for i in range(1, 11)))
+                send.assert_awaited_once_with(user, "留言已收到，我看到後會通過 Bot 回覆你。")
+                send.reset_mock()
+                self.assertEqual(database.fetchone(self.db_path,
+                    "SELECT message_count FROM user_rate_limits WHERE chat_id=?", (user,))[0], 1)
+        for sql in ("SELECT message_id FROM moderation_jobs WHERE chat_id=50",
+                    "SELECT source_message_id FROM admin_deliveries WHERE user_chat_id=51 AND delivery_kind='content'"):
+            self.assertEqual({row[0] for row in database.fetchall(self.db_path, sql)}, set(range(1, 11)))
+
     async def test_disabled_moderation_preserves_existing_delivery(self):
         with patch.object(app, "AI_MODERATION_ENABLED", False), patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)), \
              patch.object(app, "send_message", new_callable=AsyncMock):
@@ -458,9 +479,9 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_notice_is_coalesced_and_persistent(self):
         self.held()
-        self.assertEqual(repository.claim_notice(self.db_path), 1)
+        self.assertTrue(repository.claim_error_notice(self.db_path))
         database.initialize(self.db_path)
-        self.assertEqual(repository.claim_notice(self.db_path), 0)
+        self.assertFalse(repository.claim_error_notice(self.db_path))
 
     def test_removed_cf_endpoints_return_404(self):
         with TestClient(app.app) as client:

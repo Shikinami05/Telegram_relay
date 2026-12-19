@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from dotenv import dotenv_values
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -142,7 +143,7 @@ class AdminExperienceTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.callback(1, "model_set:deepseek:0")
         self.assertEqual(self.settings.moderation_model, "Qwen/Qwen3-32B")
         with patch.object(ai_settings, "probe_key", new_callable=AsyncMock) as probe:
-            await self.controller.callback(1, "enable_confirm:deepseek")
+            await self.controller.callback(1, "mode_ai_confirm:deepseek")
         probe.assert_not_awaited()
         self.assertFalse(self.settings.ai_moderation_enabled)
 
@@ -165,6 +166,7 @@ class AdminExperienceTests(unittest.IsolatedAsyncioTestCase):
              patch.object(ai_settings, "classify", AsyncMock(side_effect=[service.Verdict("allow", "ok"), service.Verdict("spam", "ok")])) as classify:
             await self.controller.callback(1, "test_confirm:deepseek")
             await self.controller.callback(1, "test_confirm:deepseek")
+            await self.controller.test_tasks[1]
         self.assertEqual(classify.await_count, 2)
         self.assertEqual(classify.await_args_list[0].args[3], "你好，想和你聊聊天。")
         self.assertIn("哈希投注", classify.await_args_list[1].args[3])
@@ -175,6 +177,7 @@ class AdminExperienceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_settings, "probe_key", AsyncMock(return_value=True)), \
              patch.object(ai_settings, "classify", new_callable=AsyncMock) as classify:
             await self.controller.callback(1, "test_confirm:deepseek")
+            await self.controller.test_tasks[1]
         classify.assert_not_awaited()
         self.assertEqual(database.fetchone(self.db, "SELECT requests FROM moderation_usage")[0], 0)
         self.assertTrue(self.settings.ai_moderation_enabled)
@@ -184,8 +187,66 @@ class AdminExperienceTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ai_settings, "probe_key", AsyncMock(return_value=True)), \
              patch.object(ai_settings, "classify", AsyncMock(return_value=service.Verdict("allow", "normal"))):
             await self.controller.callback(1, "test_confirm:deepseek")
+            await self.controller.test_tasks[1]
         self.assertIn("與預期不符", self.present.await_args.args[1])
         self.assertEqual(self.settings, original)
+
+    async def test_sample_webhook_returns_before_probe_and_parallel_classification(self):
+        release_probe, both_started = asyncio.Event(), asyncio.Event()
+        started = []
+
+        async def probe(*args):
+            self.answer.assert_awaited_once()
+            await release_probe.wait()
+            return True
+
+        async def classify(*args):
+            started.append(args[3])
+            if len(started) == 2:
+                both_started.set()
+            await both_started.wait()
+            return service.Verdict("allow", "ok")
+
+        with patch.object(app, "ai_settings_controller", self.controller), \
+             patch.object(app, "answer_callback_query", self.answer), \
+             patch.object(ai_settings, "probe_key", side_effect=probe), \
+             patch.object(ai_settings, "classify", side_effect=classify):
+            try:
+                transport = httpx.ASGITransport(app=app.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    response = await asyncio.wait_for(client.post(
+                        "/tg/webhook", headers={"X-Telegram-Bot-Api-Secret-Token": app.WEBHOOK_SECRET},
+                        json={"update_id": 881, "callback_query": self.callback("ai:test_confirm:deepseek")},
+                    ), timeout=3)
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(self.controller.test_tasks[1].done())
+                self.present.assert_not_awaited()
+                release_probe.set()
+                await asyncio.wait_for(self.controller.test_tasks[1], timeout=3)
+                self.assertTrue(both_started.is_set())
+                self.assertEqual(len(started), 2)
+                self.present.assert_awaited_once()
+            finally:
+                await self.controller.close()
+
+    async def test_background_sample_cancels_on_navigation_or_shutdown(self):
+        async def wait(*args):
+            await asyncio.Event().wait()
+
+        with patch.object(ai_settings, "probe_key", side_effect=wait):
+            for navigate in (True, False):
+                await self.controller.callback(1, "test_confirm:deepseek")
+                task = self.controller.test_tasks[1]
+                await asyncio.sleep(0)
+                if navigate:
+                    await self.controller.callback(1, "policy")
+                else:
+                    await self.controller.close()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                await asyncio.sleep(0)
+                self.assertFalse(self.controller.test_tasks)
+        self.present.assert_awaited_once()
 
     async def test_models_containing_slashes_survive_restart(self):
         self.settings = replace(self.settings, ai_provider="siliconflow", ai_api_key="sk-siliconflow-key", ai_model="Qwen/Qwen3-32B")
@@ -293,12 +354,14 @@ class AdminExperienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.fetchall(self.db, "SELECT * FROM message_links"), [])
 
     async def test_unchanged_held_queue_does_not_keep_notifying(self):
-        self.held()
-        self.assertEqual(repository.claim_notice(self.db), 1)
+        self.held(verdict="error")
+        self.assertTrue(repository.claim_error_notice(self.db))
         database.execute(self.db, "UPDATE moderation_notices SET sent_at=datetime('now','-1 day')")
-        self.assertEqual(repository.claim_notice(self.db), 0)
-        self.held(101, 51)
-        self.assertEqual(repository.claim_notice(self.db), 2)
+        self.assertFalse(repository.claim_error_notice(self.db))
+        self.held(101, 51, verdict="error")
+        self.assertFalse(repository.claim_error_notice(self.db))
+        database.execute(self.db, "UPDATE moderation_jobs SET reason='other fault' WHERE update_id=101")
+        self.assertTrue(repository.claim_error_notice(self.db))
 
     async def test_original_notification_is_never_overwritten_by_a_menu(self):
         database.execute(self.db, "INSERT INTO message_links(user_chat_id,user_message_id,admin_chat_id,admin_message_id,direction,link_kind) "

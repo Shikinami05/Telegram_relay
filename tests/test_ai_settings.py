@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from dotenv import dotenv_values
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -65,7 +66,7 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
     async def test_owner_menu_is_not_in_regular_admin_or_user_scope(self):
         for menu in (manage_webhook.USER_COMMANDS, manage_webhook.ADMIN_COMMANDS):
             self.assertNotIn("ai", {entry["command"] for entry in menu})
-        self.assertEqual({entry["command"] for entry in manage_webhook.OWNER_COMMANDS}, {"start", "cancel", "myid", "settings"})
+        self.assertEqual({entry["command"] for entry in manage_webhook.ADMIN_COMMANDS}, {"start", "cancel", "myid", "settings"})
         await self.controller.callback(2, "key_input")
         self.assertEqual(database.fetchall(self.db, "SELECT * FROM admin_config_inputs"), [])
 
@@ -179,13 +180,23 @@ class AISettingsTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.prompt(1, "limit")
         await self.controller.message(self.message(text="200", reply=101))
         self.assertEqual(self.settings.moderation_daily_limit, 200)
-        await self.controller.callback(1, "enable")
+        await self.controller.callback(1, "mode:ai")
         self.assertFalse(self.settings.ai_moderation_enabled)
         with patch.object(ai_settings, "probe_key", AsyncMock(return_value=True)):
-            await self.controller.callback(1, "enable_confirm:deepseek")
+            await self.controller.callback(1, "mode_ai_confirm:deepseek")
         self.assertTrue(self.settings.ai_moderation_enabled)
         await self.controller.callback(1, "disable")
         self.assertFalse(self.settings.ai_moderation_enabled)
+
+    async def test_retired_switches_cannot_mutate_policy_or_probe(self):
+        original = self.settings
+        with patch.object(ai_settings, "probe_key", new_callable=AsyncMock) as probe:
+            for action in ("enable", "enable_confirm:deepseek", "rules_on", "rules_off"):
+                await self.controller.callback(1, action)
+                self.assertEqual(self.settings, original)
+            probe.assert_not_awaited()
+        await self.controller.callback(1, "policy")
+        self.assertIn("管理員已回覆過的聯絡人免 AI 審核", self.send.await_args.args[1])
 
     async def test_concurrent_duplicate_input_updates_only_once(self):
         await self.controller.prompt(1, "key")

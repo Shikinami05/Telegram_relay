@@ -6,7 +6,7 @@ from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
-from tg_bot.ai_providers import MODEL_PATTERN, PROVIDERS, normalize_model
+from tg_bot.ai_providers import KEY_PATTERN, MODEL_PATTERN, PROVIDERS, normalize_model
 
 
 ADMIN_PANEL_PATH = "/tg/admin"
@@ -32,17 +32,6 @@ def env_int(name: str, default: int, minimum: int = 0) -> int:
         value = int(raw_value)
     except ValueError as exc:
         raise RuntimeError(f"{name} must be an integer") from exc
-    if value < minimum:
-        raise RuntimeError(f"{name} must be at least {minimum}")
-    return value
-
-
-def env_float(name: str, default: float, minimum: float = 0.0) -> float:
-    raw_value = os.getenv(name, str(default))
-    try:
-        value = float(raw_value)
-    except ValueError as exc:
-        raise RuntimeError(f"{name} must be a number") from exc
     if value < minimum:
         raise RuntimeError(f"{name} must be at least {minimum}")
     return value
@@ -125,7 +114,8 @@ class Settings:
 
 
 def load_settings(base_dir: Path) -> Settings:
-    load_dotenv(base_dir / ".env")
+    if os.getenv("TG_BOT_SKIP_DOTENV") != "1":
+        load_dotenv(base_dir / ".env")
 
     bot_token = os.getenv("BOT_TOKEN") or ""
     webhook_secret = os.getenv("WEBHOOK_SECRET") or ""
@@ -157,8 +147,9 @@ def load_settings(base_dir: Path) -> Settings:
     active_key = ai_key or (deepseek_api_key if provider == "deepseek" else "")
     if ai_moderation_enabled and not active_key:
         raise RuntimeError("AI_API_KEY (legacy: DEEPSEEK_API_KEY) is required when AI moderation is enabled")
-    if any(character.isspace() for character in active_key):
-        raise RuntimeError("AI_API_KEY must not contain whitespace")
+    if active_key and not KEY_PATTERN.fullmatch(active_key):
+        name = "AI_API_KEY" if ai_key else "DEEPSEEK_API_KEY"
+        raise RuntimeError(f"{name} is invalid")
     if not MODEL_PATTERN.fullmatch(normalize_model(provider, ai_model or (deepseek_model if provider == "deepseek" else ""))):
         raise RuntimeError("AI_MODEL is invalid")
 

@@ -15,6 +15,8 @@ def enqueue(db_path: Path, update_id: int, chat_id: int, message_id: int,
     version_at = int(snapshot.get("edit_date") or snapshot.get("date") or 0)
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM blacklists WHERE chat_id=?", (chat_id,)).fetchone():
+            return "blocked"
         latest = conn.execute(
             "SELECT update_id, version_at FROM moderation_jobs WHERE chat_id=? AND message_id=? "
             "ORDER BY version_at DESC, update_id DESC LIMIT 1", (chat_id, message_id),
@@ -57,6 +59,15 @@ def claim_next(db_path: Path) -> sqlite3.Row | None:
                          (row["update_id"],))
         conn.commit()
         return row
+
+
+def reserve_test_pair(db_path: Path, daily_limit: int) -> bool:
+    with database.connect(db_path) as conn:
+        conn.execute("INSERT OR IGNORE INTO moderation_usage(day) VALUES(date('now'))")
+        reserved = conn.execute("UPDATE moderation_usage SET requests=requests+2 "
+                                "WHERE day=date('now') AND requests<=?", (daily_limit - 2,)).rowcount
+        conn.commit()
+        return bool(reserved)
 
 
 def reserve_request(db_path: Path, update_id: int, daily_limit: int) -> bool:
@@ -186,23 +197,6 @@ def is_current(db_path: Path, update_id: int) -> bool:
         (update_id,)) is not None
 
 
-def claim_notice(db_path: Path) -> int:
-    with database.connect(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("SELECT update_id,updated_at FROM moderation_jobs WHERE status='held' ORDER BY update_id").fetchall()
-        count = len(rows)
-        if not count:
-            return 0
-        signature = hashlib.sha256(str([tuple(row) for row in rows]).encode()).hexdigest()
-        cursor = conn.execute(
-            "INSERT INTO moderation_notices(id,sent_at,signature) VALUES(1,CURRENT_TIMESTAMP,?) "
-            "ON CONFLICT(id) DO UPDATE SET sent_at=CURRENT_TIMESTAMP,signature=excluded.signature "
-            "WHERE sent_at < datetime('now','-10 minutes') AND signature<>excluded.signature", (signature,)
-        )
-        conn.commit()
-        return count if cursor.rowcount else 0
-
-
 def claim_error_notice(db_path: Path) -> bool:
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -242,12 +236,14 @@ def config_input(db_path: Path, admin_id: int, prompt_id: int) -> sqlite3.Row | 
 def pending_config_input(db_path: Path, admin_id: int) -> sqlite3.Row | None:
     now = int(time.time())
     with database.connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
+                           "ORDER BY prompt_id DESC LIMIT 1", (admin_id,)).fetchone()
+        if row is None or row["expires_at"] >= now:
+            return row
         conn.execute("UPDATE admin_config_inputs SET status='expired' "
                      "WHERE admin_id=? AND status='pending' AND expires_at<?", (admin_id, now))
-        row = conn.execute("SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
-                           "AND expires_at>=? ORDER BY prompt_id DESC LIMIT 1", (admin_id, now)).fetchone()
         conn.commit()
-        return row
+        return None
 
 
 def consume_config_input(db_path: Path, admin_id: int, prompt_id: int) -> bool:

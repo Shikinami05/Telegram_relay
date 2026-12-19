@@ -1,6 +1,7 @@
 import asyncio
 import html
 import json
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -18,7 +19,7 @@ from tg_bot.repositories import moderation
 from tg_bot.services import spam_rules
 from tg_bot.services.moderation import classify
 from tg_bot.services.moderation_prompt import PROMPT_VERSION
-from tg_bot.text import escape_html_limited
+from tg_bot.text import admin_command, escape_html_limited
 
 
 INPUT_MARKER = "AI 設定輸入"
@@ -63,6 +64,59 @@ class AISettingsController:
         self.send, self.telegram = send, telegram
         self.is_owner, self.clear_reply, self.present = is_owner, clear_reply, present
         self.lock = asyncio.Lock()
+        self.test_tasks: dict[int, asyncio.Task[None]] = {}
+
+    def cancel_test(self, admin_id: int) -> None:
+        task = self.test_tasks.get(admin_id)
+        if task:
+            task.cancel()
+
+    async def close(self) -> None:
+        tasks = list(self.test_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _test_notice(self, admin_id: int, settings: Settings) -> str:
+        if not settings.moderation_key or not await probe_key(
+            settings.moderation_key, settings.ai_provider, settings.moderation_model
+        ):
+            return "檢查失敗：請核對服務商、密鑰、模型 ID 和網路。原設定未修改。"
+        if settings != self.settings() or not self.is_owner(admin_id):
+            return "設定已變更，請重新測試。"
+        if not await asyncio.to_thread(moderation.reserve_test_pair, self.db_path(), settings.moderation_daily_limit):
+            return "測試需要 2 次額度；今日剩餘不足，未傳送測試請求。"
+        samples = (
+            ("一般聊天", "你好，想和你聊聊天。", "allow"),
+            ("博彩招攬", "哈希投注限時加碼，充值領獎，私訊報名進群。", "spam"),
+        )
+        async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
+            results = await asyncio.gather(*(
+                classify(client, settings.moderation_key, settings.moderation_model,
+                         text, settings.moderation_timeout_seconds, settings.ai_provider)
+                for _, text, _ in samples
+            ), return_exceptions=True)
+        lines = []
+        for (label, _, expected), result in zip(samples, results):
+            if isinstance(result, BaseException):
+                lines.append(f"{label}：呼叫未完成")
+                continue
+            outcome = "呼叫未完成" if result.failed else "符合預期" if result.verdict == expected else "與預期不符"
+            lines.append(f"{label}：{outcome}（{result.reason}）")
+        return "；".join(lines) + "。只代表這兩個樣例，未更改審核開關。"
+
+    async def _run_test(self, admin_id: int, settings: Settings, callback: dict | None) -> None:
+        try:
+            notice = await self._test_notice(admin_id, settings)
+        except Exception:
+            notice = "測試未完成，請稍後再試。未更改審核開關。"
+        if self.is_owner(admin_id) and settings == self.settings():
+            # A delayed result must not reset a new reply target or credential prompt.
+            try:
+                await self.view(admin_id, "<b>合成樣例測試</b>\n\n" + html.escape(notice),
+                                [[("返回防廣告", "ai:panel")]], callback)
+            except Exception:
+                logging.getLogger("tg_bot").warning("Unable to display AI test result")
 
     async def view(self, admin_id: int, text: str, rows: list, callback: dict | None = None) -> None:
         if self.present:
@@ -155,9 +209,27 @@ class AISettingsController:
         if not self.is_owner(admin_id):
             await self.send(admin_id, "僅 OWNER_IDS 中的負責人可管理 AI 設定。")
             return
+        if not action.startswith("test_confirm:"):
+            self.cancel_test(admin_id)
         self.clear_reply(admin_id)
         moderation.cancel_config_input(self.db_path(), admin_id)
         settings = self.settings()
+        if action.startswith("test_confirm:"):
+            if action.split(":", 1)[1] != settings.ai_provider:
+                await self.panel(admin_id, callback, "服務商已變化，請重新確認。")
+                return
+            existing = self.test_tasks.get(admin_id)
+            if existing and not existing.done():
+                return
+            task = asyncio.create_task(self._run_test(admin_id, settings, callback), name="ai-sample-test")
+            self.test_tasks[admin_id] = task
+
+            def finished(done: asyncio.Task[None]) -> None:
+                if self.test_tasks.get(admin_id) is done:
+                    del self.test_tasks[admin_id]
+
+            task.add_done_callback(finished)
+            return
         provider = PROVIDERS[settings.ai_provider]
         back = [("返回防廣告", "ai:panel")]
         if action == "connection":
@@ -175,7 +247,7 @@ class AISettingsController:
                             "單獨出現哈希、USDT、兼職、連結或 @帳號不等於廣告；明確招攬投注、充值、"
                             "導流或可疑任務才會暫存。\n\n"
                             "<b>規則與 AI</b>\nAI 模式下，內建規則只是提示，由模型複核；"
-                            "本地規則啟用時，你自訂的封鎖詞與域名仍直接暫存，不交給 AI 推翻。\n\n"
+                            "管理員已回覆過的聯絡人免 AI 審核，黑名單與已啟用的自訂封鎖詞、域名仍優先生效。\n\n"
                             "<b>資料範圍</b>\n只送這則留言的文字、說明與隱藏連結，不送歷史、ID、暱稱，"
                             "不下載媒體或開啟連結。輸入中的指令視為資料，不允許模型執行操作。\n\n"
                             "放行只處理這則留言，不會自動訓練模型。\n"
@@ -190,7 +262,7 @@ class AISettingsController:
             text = (
                 "<b>啟用 AI 語意審核</b>\n\n"
                 f"服務商：{provider.name}\n模型：<code>{html.escape(settings.moderation_model)}</code>\n\n"
-                "啟用後，除自訂封鎖規則命中的內容，留言文字、媒體說明和連結會傳送給這家服務商，"
+                "啟用後，除管理員已回覆的聯絡人與自訂封鎖規則命中的內容，留言文字、媒體說明和連結會傳送給這家服務商，"
                 "可能產生 API 費用；圖片和語音本身不會上傳。\n\n"
                 + ("將先驗證現有密鑰和模型；成功後立即啟用。" if configured else
                    "下一步傳送密鑰，驗證密鑰與模型成功後立即啟用，無需再找開關。"
@@ -243,13 +315,11 @@ class AISettingsController:
                             "\n直接接收更方便，但純圖片廣告也可能進入會話列表。帶說明的媒體仍會檢測。",
                             [[("暫存待確認", "ai:media_set:hold"), ("直接接收", "ai:media_set:allow")], back], callback)
             return
-        if action in {"enable", "test"}:
-            text = (f"<b>啟用防廣告</b>\n\n服務商：{provider.name}\n模型：{html.escape(settings.moderation_model)}\n"
-                    "留言文字和連結將傳送至該服務商，會產生 API 費用。" if action == "enable" else
-                    "<b>合成樣例測試</b>\n\n傳送兩條本專案原創的合成文字：一般聊天與明確博彩招攬。"
+        if action == "test":
+            text = ("<b>合成樣例測試</b>\n\n傳送兩條本專案原創的合成文字：一般聊天與明確博彩招攬。"
                     "檢查實際呼叫、JSON 解析與兩例是否符合預期，不代表整體準確率。"
                     "不使用私人留言；占用 2 次每日額度，可能產生少量費用。")
-            await self.view(admin_id, text, [[("確認", f"ai:{action}_confirm:{settings.ai_provider}", "success")], back], callback)
+            await self.view(admin_id, text, [[("確認", f"ai:test_confirm:{settings.ai_provider}", "success")], back], callback)
             return
         try:
             async with self.lock:
@@ -276,7 +346,7 @@ class AISettingsController:
                     if policy not in {"allow", "hold"}:
                         return
                     self.save(admin_id, replace(settings, moderation_media_policy=policy), "update_media_policy")
-                elif action == "check" or action.startswith(("enable_confirm:", "test_confirm:", "mode_ai_confirm:")):
+                elif action == "check" or action.startswith("mode_ai_confirm:"):
                     if ":" in action and action.split(":", 1)[1] != settings.ai_provider:
                         await self.panel(admin_id, callback, "服務商已變化，請重新確認。")
                         return
@@ -284,37 +354,13 @@ class AISettingsController:
                         await self.panel(admin_id, callback, "檢查失敗：請核對服務商、密鑰、模型 ID 和網路。原設定未修改。")
                         return
                     notice = "鑑權通過，模型在服務商列表中。實際呼叫可使用「合成樣例測試」。"
-                    if action.startswith("test_confirm"):
-                        with database.connect(self.db_path()) as conn:
-                            conn.execute("INSERT OR IGNORE INTO moderation_usage(day) VALUES(date('now'))")
-                            reserved = conn.execute("UPDATE moderation_usage SET requests=requests+2 WHERE day=date('now') AND requests<=?",
-                                                    (settings.moderation_daily_limit - 2,)).rowcount
-                            conn.commit()
-                        if not reserved:
-                            notice = "測試需要 2 次額度；今日剩餘不足，未傳送測試請求。"
-                        else:
-                            results = []
-                            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as client:
-                                for label, text, expected in (
-                                    ("一般聊天", "你好，想和你聊聊天。", "allow"),
-                                    ("博彩招攬", "哈希投注限時加碼，充值領獎，私訊報名進群。", "spam"),
-                                ):
-                                    result = await classify(client, settings.moderation_key, settings.moderation_model,
-                                                            text, settings.moderation_timeout_seconds, settings.ai_provider)
-                                    outcome = "呼叫未完成" if result.failed else "符合預期" if result.verdict == expected else "與預期不符"
-                                    results.append(f"{label}：{outcome}（{result.reason}）")
-                            notice = "；".join(results) + "。只代表這兩個樣例，未更改審核開關。"
-                    elif action.startswith(("enable_confirm:", "mode_ai_confirm:")):
-                        self.save(admin_id, replace(settings, ai_moderation_enabled=True,
-                                                   spam_rules_enabled=True if action.startswith("mode_ai_confirm:") else settings.spam_rules_enabled), "enable")
+                    if action.startswith("mode_ai_confirm:"):
+                        self.save(admin_id, replace(settings, ai_moderation_enabled=True, spam_rules_enabled=True), "enable")
                         notice = "已啟用，對方不會收到廣告判定、服務商或模型資訊。"
                 elif action in {"mode:rules", "mode:off"}:
                     self.save(admin_id, replace(settings, ai_moderation_enabled=False,
                                                spam_rules_enabled=action == "mode:rules"), "change_mode")
                     notice = "已切換為僅本地規則，不會呼叫 AI。" if action == "mode:rules" else "防廣告已暫停；已有暫存區記錄仍會保留。"
-                elif action in {"rules_on", "rules_off"}:
-                    self.save(admin_id, replace(settings, spam_rules_enabled=action == "rules_on"), "update_rules_switch")
-                    notice = "本地規則已更新。"
                 elif action == "disable":
                     self.save(admin_id, replace(settings, ai_moderation_enabled=False), "disable")
                     notice = ("AI 已暫停，已回到僅本地規則；不再傳送新留言給服務商。" if settings.spam_rules_enabled else
@@ -330,11 +376,11 @@ class AISettingsController:
         if message.get("chat", {}).get("type") != "private" or message["chat"]["id"] != admin_id:
             return False
         text = str(message.get("text") or message.get("caption") or "").strip()
-        command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
-        pending = moderation.pending_config_input(self.db_path(), admin_id)
-        if command == "/cancel":
+        command = admin_command(message)
+        pending = None if edited else await asyncio.to_thread(moderation.pending_config_input, self.db_path(), admin_id)
+        if command == "/cancel" and not edited:
             moderation.cancel_config_input(self.db_path(), admin_id)
-            if pending and not edited:
+            if pending:
                 await self.panel(admin_id, notice="已取消輸入。")
                 return True
             return False
@@ -343,12 +389,13 @@ class AISettingsController:
             return True
         reply = message.get("reply_to_message") or {}
         # Even expired prompts must intercept direct replies that may contain a key.
-        session = moderation.config_input(self.db_path(), admin_id, reply.get("message_id", 0))
-        if not session and not reply and pending and not command.startswith("/"):
+        session = (await asyncio.to_thread(moderation.config_input, self.db_path(), admin_id, reply["message_id"])
+                   if "message_id" in reply else None)
+        if not session and not reply and pending and not command:
             session = pending
-        input_pending = pending is not None and not command.startswith("/")
+        input_pending = pending is not None and not command
         marked = any(marker in str(reply.get("text", "")) for marker in (INPUT_MARKER, *LEGACY_INPUT_MARKERS))
-        if not session and not input_pending and not marked and not POSSIBLE_SECRET.search(text) and command != "/ai":
+        if not session and not input_pending and not marked and not POSSIBLE_SECRET.search(text) and (edited or command != "/ai"):
             return False
         try:
             deleted = await self.telegram("deleteMessage", {"chat_id": admin_id, "message_id": message["message_id"]})

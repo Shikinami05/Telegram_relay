@@ -40,7 +40,7 @@ if [[ "$HTTPS_PORT" != "443" && "$HTTPS_PORT" != "8443" ]]; then
     echo "HTTPS_PORT must be 443 or 8443 for Telegram webhooks." >&2
     exit 1
 fi
-if [[ ! -f "$ENV_FILE" ]]; then
+if [[ ! -f "$ENV_FILE" || -L "$ENV_FILE" ]]; then
     echo ".env was not found in $PROJECT_DIR; run scripts/install.sh first." >&2
     exit 1
 fi
@@ -146,13 +146,17 @@ else
     WEBHOOK_URL_VALUE="https://${DOMAIN_NAME}:${HTTPS_PORT}/tg/webhook"
 fi
 
-if grep -q '^WEBHOOK_URL=' "$ENV_FILE"; then
-    sed -i "s|^WEBHOOK_URL=.*$|WEBHOOK_URL=$WEBHOOK_URL_VALUE|" "$ENV_FILE"
-else
-    printf '\nWEBHOOK_URL=%s\n' "$WEBHOOK_URL_VALUE" >> "$ENV_FILE"
-fi
-chown "$APP_USER:$APP_USER" "$ENV_FILE"
-chmod 600 "$ENV_FILE"
+runuser -u "$APP_USER" -- bash -s -- "$ENV_FILE" "$WEBHOOK_URL_VALUE" <<'UPDATE_ENV'
+set -euo pipefail
+umask 077
+[[ -f "$1" && ! -L "$1" ]]
+staged="$(mktemp "$1.XXXXXXXX")"
+trap 'rm -f -- "$staged"' EXIT
+awk -v url="$2" '!/^[[:space:]]*(export[[:space:]]+)?WEBHOOK_URL[[:space:]]*=/ {print}
+    END {print "WEBHOOK_URL=" url}' "$1" > "$staged"
+chmod 600 "$staged"
+mv -fT -- "$staged" "$1"
+UPDATE_ENV
 
 systemctl restart "$SERVICE_NAME"
 for _ in {1..20}; do
@@ -174,4 +178,3 @@ echo "Public webhook: $WEBHOOK_URL_VALUE"
 if [[ "$HTTPS_PORT" == "8443" ]]; then
     echo "Ensure TCP port 8443 is allowed by UFW and the VPS provider firewall."
 fi
-

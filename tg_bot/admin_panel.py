@@ -1,3 +1,4 @@
+import asyncio
 import hmac
 import json
 import re
@@ -24,7 +25,7 @@ PRIVATE_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": (
         "default-src 'none'; script-src 'self' https://telegram.org; style-src 'self'; "
-        "connect-src 'self'; frame-ancestors 'self' https://web.telegram.org; "
+        "connect-src 'self'; frame-ancestors 'self' https://web.telegram.org https://*.web.telegram.org; "
         "base-uri 'none'; form-action 'none'"
     ),
 }
@@ -105,7 +106,8 @@ def build_admin_panel(
         page: Annotated[int, Query(ge=1, le=10000)] = 1,
         q: Annotated[str, Query(max_length=80)] = "",
     ) -> JSONResponse:
-        rows = access.list_managed_contacts(
+        rows = await asyncio.to_thread(
+            access.list_managed_contacts,
             db_path(), blocked_only=tab == "blocked", search=q.strip().removeprefix("@"),
             limit=PAGE_SIZE + 1, offset=(page - 1) * PAGE_SIZE,
         )
@@ -119,7 +121,7 @@ def build_admin_panel(
         } for row in rows[:PAGE_SIZE]]
         return JSONResponse({"contacts": result, "has_next": page < 10000 and len(rows) > PAGE_SIZE}, headers=PRIVATE_HEADERS)
 
-    async def set_blocked(admin_id: int, chat_id: int, blocked: bool) -> JSONResponse:
+    def set_blocked(admin_id: int, chat_id: int, blocked: bool) -> JSONResponse:
         if blocked:
             if is_admin(chat_id):
                 raise HTTPException(409, headers=PRIVATE_HEADERS)
@@ -135,13 +137,13 @@ def build_admin_panel(
         admin_id: Annotated[int, Depends(require_admin)],
         chat_id: Annotated[int, PathParameter(ge=1, le=TELEGRAM_ID_MAX)],
     ) -> JSONResponse:
-        return await set_blocked(admin_id, chat_id, True)
+        return await asyncio.to_thread(set_blocked, admin_id, chat_id, True)
 
     @router.delete("/api/blacklist/{chat_id}")
     async def unblock(
         admin_id: Annotated[int, Depends(require_admin)],
         chat_id: Annotated[int, PathParameter(ge=1, le=TELEGRAM_ID_MAX)],
     ) -> JSONResponse:
-        return await set_blocked(admin_id, chat_id, False)
+        return await asyncio.to_thread(set_blocked, admin_id, chat_id, False)
 
     return router

@@ -6,6 +6,20 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 class DeploymentConfigTests(unittest.TestCase):
+    def test_fresh_install_and_release_script_defaults(self):
+        install = (PROJECT_DIR / "scripts/install.sh").read_text(encoding="utf-8")
+        example = (PROJECT_DIR / ".env.example").read_text(encoding="utf-8")
+        for setting in ("ADMIN_PANEL_ENABLED=false", "AI_PROVIDER=deepseek", "AI_API_KEY=",
+                        "AI_MODEL=deepseek-flash", "MODERATION_MEDIA_POLICY=hold"):
+            self.assertIn(setting, example.splitlines())
+            self.assertIn(f"printf '{setting}\\n'", install)
+        self.assertIn('IFS= read -r -s -p "BOT_TOKEN:', install)
+        self.assertIn('IFS= read -r -p "ADMIN_IDS', install)
+        self.assertLess(install.index('validate_initial_credentials "$BOT_TOKEN_INPUT" "$ADMIN_IDS_INPUT"'),
+                        install.index("printf 'BOT_TOKEN="))
+        release = (PROJECT_DIR / "scripts/create-release.sh").read_text(encoding="utf-8")
+        self.assertIn('for file in scripts/*.sh; do bash -n "$file"; done', release)
+
     def test_service_and_proxy_keep_webhook_private(self) -> None:
         service = (PROJECT_DIR / "deploy" / "tg-bot.service.example").read_text(
             encoding="utf-8"
@@ -46,6 +60,7 @@ class DeploymentConfigTests(unittest.TestCase):
         )
         self.assertNotIn("__", rendered)
         self.assertIn("listen 8443 ssl;", rendered)
+        self.assertIn("proxy_set_header Host $http_host;", rendered.split("location ~ ^/tg/admin", 1)[1])
         self.assertIn(
             "return 301 https://$host:8443$request_uri;",
             rendered,
@@ -70,6 +85,15 @@ class DeploymentConfigTests(unittest.TestCase):
         activate_flag = script.index("ACTIVATION_ATTEMPTED=true", backup)
         start = script.index('systemctl start "$SERVICE_NAME"', activate_flag)
         health = script.index('wait_for_health "$TARGET_VERSION"', start)
+        checkout = script.index('checkout --detach "$TARGET_COMMIT"')
+        self.assertLess(backup, checkout)
+        self.assertLess(checkout, start)
+        self.assertLess(script.index('archive "$TARGET_COMMIT"'), preflight)
+        self.assertLess(script.index('cd "$STAGED_SOURCE"'), preflight)
+        self.assertLess(script.index('env -i'), preflight)
+        self.assertIn('TG_BOT_SKIP_DOTENV=1 BOT_TOKEN=test-token WEBHOOK_SECRET=test-secret ADMIN_IDS=1,2',
+                      script[:preflight])
+        self.assertLess(script.index('ROLLBACK_ARMED=false', health), script.index('/usr/local/bin/tg-bot'))
         self.assertEqual(script.count('"$BACKUP_HELPER" create'), 1)
         self.assertGreater(health, preflight)
 
@@ -105,9 +129,11 @@ class DeploymentConfigTests(unittest.TestCase):
         )
 
         self.assertIn(
-            "https://github.com/Shikinami05/TelegramCustomerServiceBot.git",
+            "https://github.com/Shikinami05/Telegram_relay.git",
             bootstrap,
         )
+        self.assertNotIn("remote set-url", bootstrap)
+        self.assertIn("remote get-url origin >/dev/null 2>&1", bootstrap)
         self.assertIn("--version latest", bootstrap)
         self.assertIn("</dev/tty", bootstrap)
         self.assertIn("INSTALL_WEBHOOK_URL", install_script)
@@ -179,6 +205,18 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn('gh release create "${RELEASE_TAG}"', workflow)
         self.assertIn("does not match VERSION", release_script)
         self.assertIn("scripts/manage_moderation.py", release_script)
+
+    def test_release_runs_the_same_version_matrix_and_configurations_as_ci(self):
+        workflows = PROJECT_DIR / ".github" / "workflows"
+        ci = (workflows / "ci.yml").read_text(encoding="utf-8")
+        release = (workflows / "release.yml").read_text(encoding="utf-8").split("  publish:")[0]
+        start = "      - run: python -m pip install --upgrade pip"
+        for workflow in (ci, release):
+            self.assertIn('python-version: ["3.10", "3.12", "3.13"]', workflow)
+            self.assertIn('python-version: ${{ matrix.python-version }}', workflow)
+            self.assertIn('TG_BOT_SKIP_DOTENV: "1"', workflow)
+            self.assertEqual(workflow.count("python -m unittest discover"), 2)
+        self.assertEqual(ci[ci.index(start):].strip(), release[release.index(start):].strip())
 
 
 if __name__ == "__main__":
