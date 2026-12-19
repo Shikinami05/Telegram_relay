@@ -22,6 +22,7 @@ class CommandMenuTests(unittest.TestCase):
 
         self.assertEqual(user_payload["scope"], {"type": "all_private_chats"})
         self.assertEqual(user_payload["commands"], manage_webhook.USER_COMMANDS)
+        self.assertEqual({entry["command"] for entry in manage_webhook.USER_COMMANDS}, {"start", "myid"})
         self.assertEqual(
             first_admin_payload["scope"], {"type": "chat", "chat_id": 10}
         )

@@ -66,6 +66,31 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
         moderation.enqueue(self.db, update, user, message["message_id"], snapshot(message), text, False)
         return moderation.claim_next(self.db)
 
+    async def test_mixed_case_commands_are_not_forwarded_in_reply_mode(self):
+        self.receive()
+        with patch.object(app, "copy_message", new_callable=AsyncMock) as outgoing:
+            for mid, command in enumerate(("/Cancel", "/Start", "/START@MyBot", "/AI"), 701):
+                with self.subTest(command=command):
+                    outgoing.reset_mock()
+                    self.send.reset_mock()
+                    app.set_admin_state(1, 50)
+                    await app.handle_admin_message(self.message(1, mid, command), mid)
+                    outgoing.assert_not_awaited()
+                    self.assertIsNone(app.get_admin_state(1))
+                    if command == "/Cancel":
+                        self.assertIn("已退出持續回覆", self.send.await_args.args[1])
+                    elif command == "/AI":
+                        self.assertIn("AI 防廣告", self.send.await_args.args[1])
+                    else:
+                        self.assertEqual(self.send.await_args.args[1], app.format_admin_dashboard(1))
+
+    async def test_mixed_case_cancel_stops_pending_config_input(self):
+        moderation.begin_config_input(self.db, 1, 600, "key")
+        await app.handle_admin_message(self.message(1, 701, "/Cancel"), 200)
+        self.assertEqual(moderation.config_input(self.db, 1, 600)["status"], "canceled")
+        self.assertIn("已取消輸入", self.send.await_args.args[1])
+        self.telegram.assert_not_awaited()
+
     async def test_admin_commands_do_not_consume_paths_or_media_captions(self):
         self.receive()
         app.add_message_link(50, 10, 1, 700, "user_to_admin", "notification")
@@ -717,6 +742,7 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(button["callback_data"].encode()), 64)
 
     async def test_menu_and_welcome_keep_the_requested_entries(self):
+        self.assertEqual({entry["command"] for entry in manage_webhook.USER_COMMANDS}, {"start", "myid"})
         self.assertEqual({entry["command"] for entry in manage_webhook.ADMIN_COMMANDS},
                          {"start", "cancel", "myid", "settings"})
         await app.handle_admin_command(1, "/myid")
@@ -793,6 +819,10 @@ class PersonalChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(spam_rules.read_rules(self.db), before)
         spam_rules.replace_rules(self.db, "词语：.*")
         self.assertIsNone(spam_rules.check(self.db, "ordinary message"))
+
+    def test_traditional_help_request_quoting_a_promotion_is_not_spam(self):
+        self.assertIsNone(spam_rules.check_builtin("有人給我發幸運哈希開桌，首充有獎勵，進群領取額度，怎麼屏蔽這種廣告？"))
+        self.assertEqual(spam_rules.normalize("嗎種類"), "吗种类")
 
     async def test_traditional_promotions_reports_and_original_text(self):
         original = "幸運哈希開桌，首充有獎勵，進群領取額度"

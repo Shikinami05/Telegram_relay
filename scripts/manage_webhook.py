@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 USER_COMMANDS = [
     {"command": "start", "description": "打開留言入口"},
+    {"command": "myid", "description": "查看自己的 Telegram ID"},
 ]
 
 ADMIN_COMMANDS = [
