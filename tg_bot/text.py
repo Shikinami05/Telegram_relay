@@ -16,8 +16,8 @@ def admin_command(message: dict[str, Any]) -> str:
     if "caption" in message:
         return ""
     text = message.get("text") or ""
-    match = re.match(r"^(/[a-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?=\s|$)", text)
-    return match[1] if match else ""
+    match = re.match(r"^(/[A-Za-z0-9_]+)(?:@[A-Za-z0-9_]+)?(?=\s|$)", text)
+    return match[1].lower() if match else ""
 
 
 def needs_full_text(message: dict[str, Any]) -> bool:

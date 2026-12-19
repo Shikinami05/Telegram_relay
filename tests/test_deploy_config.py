@@ -128,10 +128,10 @@ class DeploymentConfigTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn(
-            "https://github.com/Shikinami05/Telegram_relay.git",
-            bootstrap,
-        )
+        repository = "Shikinami05/Telegram_relay"
+        readme = (PROJECT_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"git clone git@github.com:{repository}.git", readme)
+        self.assertIn(f'REPOSITORY_URL="https://github.com/{repository}.git"', bootstrap)
         self.assertNotIn("remote set-url", bootstrap)
         self.assertIn("remote get-url origin >/dev/null 2>&1", bootstrap)
         self.assertIn("--version latest", bootstrap)
