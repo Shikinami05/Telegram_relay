@@ -62,6 +62,17 @@ class DeploymentConfigTests(unittest.TestCase):
         self.assertIn("deploy/tg-bot.service.example", script)
         self.assertIn("systemctl daemon-reload", script)
 
+    def test_updater_stops_the_service_and_snapshots_only_after_preflight(self) -> None:
+        script = (PROJECT_DIR / "scripts" / "update.sh").read_text(encoding="utf-8")
+        preflight = script.index('-m unittest discover')
+        stop = script.index('systemctl stop "$SERVICE_NAME"', preflight)
+        backup = script.index('"$BACKUP_HELPER" create', stop)
+        activate_flag = script.index("ACTIVATION_ATTEMPTED=true", backup)
+        start = script.index('systemctl start "$SERVICE_NAME"', activate_flag)
+        health = script.index('wait_for_health "$TARGET_VERSION"', start)
+        self.assertEqual(script.count('"$BACKUP_HELPER" create'), 1)
+        self.assertGreater(health, preflight)
+
     def test_installer_seeds_owner_and_queue_defaults(self) -> None:
         script = (PROJECT_DIR / "scripts" / "install.sh").read_text(encoding="utf-8")
         self.assertIn("OWNER_IDS=%s", script)

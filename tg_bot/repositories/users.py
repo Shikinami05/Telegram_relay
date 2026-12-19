@@ -133,7 +133,7 @@ def get_history(
             SELECT sender_type, text, edited_at, created_at
             FROM message_logs
             WHERE chat_id = ?
-              AND (telegram_message_id IS NULL OR telegram_message_id != ?)
+              AND NOT (sender_type = 'user' AND telegram_message_id IS ?)
             ORDER BY id DESC
             LIMIT ?
             """,

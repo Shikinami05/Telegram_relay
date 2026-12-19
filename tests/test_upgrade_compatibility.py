@@ -11,6 +11,16 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 class UpgradeCompatibilityTests(unittest.TestCase):
+    def bash(self) -> str:
+        if os.name == "nt":
+            git_bash = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
+            if git_bash.is_file():
+                return str(git_bash)
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("Bash is required for the deployment script tests")
+        return bash
+
     def test_pre_ai_updater_can_compile_the_new_release(self) -> None:
         # This is the validation command still running after v1.6.1 checks out a tag.
         legacy_files = (
@@ -48,13 +58,7 @@ class UpgradeCompatibilityTests(unittest.TestCase):
                     self.assertEqual(env_file.read_text(encoding="utf-8"), original)
 
     def test_installer_ai_opt_in_invokes_one_complete_command(self) -> None:
-        bash = shutil.which("bash")
-        if not bash and os.name == "nt":
-            git_bash = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/bin/bash.exe"
-            if git_bash.is_file():
-                bash = str(git_bash)
-        if not bash:
-            self.skipTest("Bash is required for the installer command test")
+        bash = self.bash()
         script = (PROJECT_DIR / "scripts/install.sh").read_text(encoding="utf-8")
         opt_in = script.split('case "${AI_CHOICE,,}" in', 1)[1].split("y|yes)", 1)[1].split(";;", 1)[0]
         probe = (
@@ -75,3 +79,77 @@ class UpgradeCompatibilityTests(unittest.TestCase):
             b"/nonexistent-tg-bot-test/venv/bin/python",
             b"/nonexistent-tg-bot-test/scripts/manage_moderation.py", b"enable",
         ])
+
+    def test_rollback_preserves_live_data_before_activation_and_requires_safe_stop(self) -> None:
+        script = (PROJECT_DIR / "scripts/update.sh").read_text(encoding="utf-8")
+        rollback = "rollback_update() {" + script.split("rollback_update() {", 1)[1].split("\nfinish() {", 1)[0]
+        probe = """
+set -eu
+APP_USER=test
+PROJECT_DIR=.
+SERVICE_NAME=test
+SERVICE_BACKUP=service_backup
+SERVICE_FILE=service
+PYTHON_BIN=fake_python
+BACKUP_HELPER=fake_backup
+PREVIOUS_COMMIT=old
+PREVIOUS_BRANCH=
+PREVIOUS_VERSION=1.10.0
+DATABASE_EXISTED=true
+ROLLBACK_DB=backup.db
+SERVICE_TRANSITION_STARTED=$1
+ACTIVATION_ATTEMPTED=$2
+stop_ok=$3
+restore_ok=$4
+systemctl() { printf 'systemctl:%s\\n' "$1"; [[ "$1" != stop || "$stop_ok" == true ]]; }
+git_as_app() { printf 'git\\n'; }
+runuser() {
+    if [[ "$*" == *"fake_backup restore"* ]]; then
+        printf 'restore\\n'
+        [[ "$restore_ok" == true ]]
+    else
+        printf 'pip\\n'
+    fi
+}
+install() { printf 'restore-service\\n'; }
+wait_for_health() { printf 'health:%s\\n' "$1"; }
+: > backup.db
+""" + rollback + "\nrollback_update\n"
+        for args, code, expected in (
+            (("false", "false", "true", "true"), 0, ["git", "pip", "health:1.10.0"]),
+            (("true", "false", "true", "true"), 0,
+             ["systemctl:stop", "git", "pip", "restore-service", "systemctl:daemon-reload", "systemctl:start", "health:1.10.0"]),
+            (("true", "true", "true", "true"), 0,
+             ["systemctl:stop", "git", "pip", "restore", "restore-service", "systemctl:daemon-reload", "systemctl:start", "health:1.10.0"]),
+            (("true", "true", "false", "true"), 1, ["systemctl:stop"]),
+            (("true", "true", "true", "false"), 1,
+             ["systemctl:stop", "git", "pip", "restore", "restore-service", "systemctl:daemon-reload"]),
+        ):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as directory:
+                (Path(directory) / "requirements.txt").touch()
+                result = subprocess.run([self.bash(), "--noprofile", "--norc", "-c", probe, "rollback-test", *args],
+                                        cwd=directory, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), expected)
+
+    def test_health_check_requires_the_expected_running_version(self) -> None:
+        common = (PROJECT_DIR / "scripts/common.sh").read_text(encoding="utf-8")
+        probe = """
+set -eu
+curl() {
+    [[ "$*" == *" --max-time 2 "* ]] || return 1
+    printf '%s\\n' "$PROBE_HEALTH_PAYLOAD"
+}
+""" + common + '\nbot_health_matches "$1" 1.11.1\n'
+        for payload, success in (
+            ('{"ok":true,"version":"1.11.1"}', True),
+            ('{"ok":true,"version":"1.10.0"}', False),
+            ('{"ok":false,"version":"1.11.1"}', False),
+            ('{"ok":1,"version":"1.11.1"}', False),
+            ('malformed', False),
+        ):
+            with self.subTest(payload=payload):
+                result = subprocess.run([self.bash(), "--noprofile", "--norc", "-c", probe,
+                                         "health-test", sys.executable], capture_output=True, text=True, timeout=30,
+                                        env={**os.environ, "PROBE_HEALTH_PAYLOAD": payload})
+                self.assertEqual(result.returncode, 0 if success else 1, result.stderr)

@@ -47,24 +47,25 @@ RENDERED_SERVICE="$(mktemp)"
 SERVICE_BACKUP="$(mktemp)"
 BACKUP_HELPER="$(mktemp)"
 ROLLBACK_ARMED=false
-SERVICE_EXISTED=false
+SERVICE_TRANSITION_STARTED=false
+ACTIVATION_ATTEMPTED=false
 DATABASE_EXISTED=false
 ROLLBACK_DB=""
 PREVIOUS_COMMIT=""
 PREVIOUS_BRANCH=""
+PREVIOUS_VERSION=""
 
 source "$SCRIPT_DIR/common.sh"
 
 wait_for_health() {
-    local healthy=false
+    local expected_version="$1"
     for _ in {1..20}; do
-        if curl --fail --silent http://127.0.0.1:9000/healthz >/dev/null; then
-            healthy=true
-            break
+        if bot_health_matches "$PYTHON_BIN" "$expected_version"; then
+            return 0
         fi
         sleep 1
     done
-    [[ "$healthy" == "true" ]]
+    return 1
 }
 
 rollback_update() {
@@ -72,7 +73,10 @@ rollback_update() {
     set +e
     echo "Update failed. Restoring the previous deployment..." >&2
 
-    systemctl stop "$SERVICE_NAME" || rollback_failed=true
+    if [[ "$SERVICE_TRANSITION_STARTED" == "true" ]] && ! systemctl stop "$SERVICE_NAME"; then
+        echo "Cannot stop $SERVICE_NAME safely. Deployment files and database were not restored." >&2
+        return 1
+    fi
 
     if [[ -n "$PREVIOUS_BRANCH" ]]; then
         git_as_app -C "$PROJECT_DIR" checkout "$PREVIOUS_BRANCH" \
@@ -92,28 +96,37 @@ rollback_update() {
         rollback_failed=true
     fi
 
-    if [[ -n "$ROLLBACK_DB" && -f "$ROLLBACK_DB" ]]; then
-        runuser -u "$APP_USER" -- "$PYTHON_BIN" "$BACKUP_HELPER" restore \
-            --database "$PROJECT_DIR/bot.db" \
-            --input "$ROLLBACK_DB" \
-            || rollback_failed=true
-    elif [[ "$DATABASE_EXISTED" == "false" ]]; then
-        rm -f \
-            "$PROJECT_DIR/bot.db" \
-            "$PROJECT_DIR/bot.db-wal" \
-            "$PROJECT_DIR/bot.db-shm" \
-            || rollback_failed=true
+    if [[ "$ACTIVATION_ATTEMPTED" == "true" ]]; then
+        if [[ "$DATABASE_EXISTED" == "true" ]]; then
+            if [[ -n "$ROLLBACK_DB" && -f "$ROLLBACK_DB" ]]; then
+                runuser -u "$APP_USER" -- "$PYTHON_BIN" "$BACKUP_HELPER" restore \
+                    --database "$PROJECT_DIR/bot.db" \
+                    --input "$ROLLBACK_DB" \
+                    || rollback_failed=true
+            else
+                echo "The rollback database backup is missing." >&2
+                rollback_failed=true
+            fi
+        else
+            rm -f \
+                "$PROJECT_DIR/bot.db" \
+                "$PROJECT_DIR/bot.db-wal" \
+                "$PROJECT_DIR/bot.db-shm" \
+                || rollback_failed=true
+        fi
     fi
 
-    if [[ "$SERVICE_EXISTED" == "true" ]]; then
+    if [[ "$SERVICE_TRANSITION_STARTED" == "true" ]]; then
         install -m 644 "$SERVICE_BACKUP" "$SERVICE_FILE" \
             || rollback_failed=true
-    else
-        rm -f "$SERVICE_FILE" || rollback_failed=true
+        systemctl daemon-reload || rollback_failed=true
+        if [[ "$rollback_failed" == "false" ]]; then
+            systemctl start "$SERVICE_NAME" || rollback_failed=true
+        fi
     fi
-    systemctl daemon-reload || rollback_failed=true
-    systemctl restart "$SERVICE_NAME" || rollback_failed=true
-    wait_for_health || rollback_failed=true
+    if [[ "$rollback_failed" == "false" ]]; then
+        wait_for_health "$PREVIOUS_VERSION" || rollback_failed=true
+    fi
 
     if [[ "$rollback_failed" == "true" ]]; then
         echo "Automatic rollback was incomplete. Inspect the service immediately:" >&2
@@ -158,6 +171,7 @@ fi
 require_clean_git_checkout "$PROJECT_DIR"
 
 PREVIOUS_COMMIT="$(git_as_app -C "$PROJECT_DIR" rev-parse HEAD)"
+PREVIOUS_VERSION="$(git_as_app -C "$PROJECT_DIR" show "$PREVIOUS_COMMIT:VERSION" | tr -d '[:space:]')"
 PREVIOUS_BRANCH="$(
     git_as_app -C "$PROJECT_DIR" symbolic-ref --quiet --short HEAD || true
 )"
@@ -187,23 +201,7 @@ fi
 
 install -o "$APP_USER" -g "$APP_USER" -m 600 \
     "$PROJECT_DIR/scripts/manage_backup.py" "$BACKUP_HELPER"
-if [[ -f "$SERVICE_FILE" ]]; then
-    cp "$SERVICE_FILE" "$SERVICE_BACKUP"
-    SERVICE_EXISTED=true
-fi
-
-if [[ -f "$PROJECT_DIR/bot.db" ]]; then
-    DATABASE_EXISTED=true
-    rollback_dir="$PROJECT_DIR/backups/rollback"
-    install -d -o "$APP_USER" -g "$APP_USER" -m 700 "$rollback_dir"
-    ROLLBACK_DB="$rollback_dir/rollback-$(
-        date -u +%Y%m%dT%H%M%SZ
-    )-${PREVIOUS_COMMIT:0:12}-$$.db"
-    runuser -u "$APP_USER" -- "$PYTHON_BIN" "$BACKUP_HELPER" create \
-        --database "$PROJECT_DIR/bot.db" \
-        --output "$ROLLBACK_DB" \
-        --keep "$ROLLBACK_BACKUP_KEEP"
-fi
+cp "$SERVICE_FILE" "$SERVICE_BACKUP"
 
 ROLLBACK_ARMED=true
 if [[ -n "$REQUESTED_VERSION" ]]; then
@@ -225,15 +223,34 @@ runuser -u "$APP_USER" -- "$PYTHON_BIN" -m py_compile app.py
 runuser -u "$APP_USER" -- "$PYTHON_BIN" -m unittest discover -s tests -v
 runuser -u "$APP_USER" -- bash scripts/version.sh --short
 
+TARGET_VERSION="$(tr -d '[:space:]' < VERSION)"
+SERVICE_TRANSITION_STARTED=true
+systemctl stop "$SERVICE_NAME"
+
+# Snapshot after the old process stops so preflight traffic is included.
+if [[ -f "$PROJECT_DIR/bot.db" ]]; then
+    DATABASE_EXISTED=true
+    rollback_dir="$PROJECT_DIR/backups/rollback"
+    install -d -o "$APP_USER" -g "$APP_USER" -m 700 "$rollback_dir"
+    ROLLBACK_DB="$rollback_dir/rollback-$(
+        date -u +%Y%m%dT%H%M%SZ
+    )-${PREVIOUS_COMMIT:0:12}-$$.db"
+    runuser -u "$APP_USER" -- "$PYTHON_BIN" "$BACKUP_HELPER" create \
+        --database "$PROJECT_DIR/bot.db" \
+        --output "$ROLLBACK_DB" \
+        --keep "$ROLLBACK_BACKUP_KEEP"
+fi
+
 sed \
     -e "s|__APP_USER__|$APP_USER|g" \
     -e "s|__INSTALL_DIR__|$PROJECT_DIR|g" \
     "$PROJECT_DIR/deploy/tg-bot.service.example" > "$RENDERED_SERVICE"
 install -m 644 "$RENDERED_SERVICE" "$SERVICE_FILE"
 systemctl daemon-reload
-systemctl restart "$SERVICE_NAME"
+ACTIVATION_ATTEMPTED=true
+systemctl start "$SERVICE_NAME"
 
-if ! wait_for_health; then
+if ! wait_for_health "$TARGET_VERSION"; then
     journalctl -u "$SERVICE_NAME" -n 80 --no-pager
     false
 fi

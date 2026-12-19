@@ -23,14 +23,14 @@ def prepare_cleanup(db_path: Path, admin_id: int, *, now: int | None = None) -> 
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
-            "SELECT chat_id,last_inbound_seq FROM conversations WHERE archived_at IS NULL ORDER BY chat_id LIMIT 10001"
+            "SELECT chat_id,inbound_revision FROM conversations WHERE archived_at IS NULL ORDER BY chat_id LIMIT 10001"
         ).fetchall()
         if len(rows) > 10000:
             raise ValueError("會話數超出單次整理上限，請分批整理")
         conn.execute("DELETE FROM conversation_cleanups WHERE expires_at<?", (now - 86400,))
         conn.execute("UPDATE conversation_cleanups SET status='canceled' WHERE admin_id=? AND status='pending'", (admin_id,))
         conn.execute("INSERT INTO conversation_cleanups(token,admin_id,snapshot,expires_at) VALUES(?,?,?,?)",
-                     (token, admin_id, json.dumps([(row["chat_id"], row["last_inbound_seq"]) for row in rows]), now + 180))
+                     (token, admin_id, json.dumps({"inbound_revisions": [tuple(row) for row in rows]}), now + 180))
         conn.commit()
     return token, len(rows)
 
@@ -51,14 +51,16 @@ def finish_cleanup(db_path: Path, admin_id: int, token: str, *, cancel: bool = F
             conn.execute("UPDATE conversation_cleanups SET status='canceled' WHERE token=?", (token,))
             conn.commit()
             return CleanupResult("canceled")
-        expected = dict(json.loads(action["snapshot"]))
-        active = conn.execute("SELECT chat_id,last_inbound_seq FROM conversations WHERE archived_at IS NULL").fetchall()
-        eligible = [(row["chat_id"], row["last_inbound_seq"]) for row in active
-                    if expected.get(row["chat_id"]) == row["last_inbound_seq"]]
+        snapshot = json.loads(action["snapshot"])
+        if not isinstance(snapshot, dict) or "inbound_revisions" not in snapshot:
+            return CleanupResult("expired")
+        expected = dict(snapshot["inbound_revisions"])
+        active = conn.execute("SELECT chat_id,inbound_revision FROM conversations WHERE archived_at IS NULL").fetchall()
+        eligible = [tuple(row) for row in active if expected.get(row["chat_id"]) == row["inbound_revision"]]
         # One transaction consumes the confirmation and preserves changed/new conversations.
         conn.executemany(
             "UPDATE conversations SET archived_at=CURRENT_TIMESTAMP,last_read_seq=last_inbound_seq,unread_count=0 "
-            "WHERE chat_id=? AND last_inbound_seq=?", eligible,
+            "WHERE chat_id=? AND inbound_revision=?", eligible,
         )
         conn.executemany("DELETE FROM admin_states WHERE target_chat_id=?", [(chat_id,) for chat_id, _ in eligible])
         conn.execute("UPDATE conversation_cleanups SET status='used' WHERE token=?", (token,))
@@ -173,9 +175,9 @@ def record_activity_in_connection(conn: sqlite3.Connection, chat_id: int, increm
     conn.execute(
         """
         INSERT INTO conversations (
-            chat_id, status, unread_count, last_inbound_seq, last_user_message_at, updated_at
+            chat_id, status, unread_count, last_inbound_seq, inbound_revision, last_user_message_at, updated_at
         )
-        VALUES (?, 'open', 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        VALUES (?, 'open', 1, 1, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT(chat_id) DO UPDATE SET
             status = 'open',
             unread_count = CASE
@@ -184,6 +186,7 @@ def record_activity_in_connection(conn: sqlite3.Connection, chat_id: int, increm
             END,
             last_inbound_seq = conversations.last_inbound_seq + CASE
                 WHEN ? OR conversations.unread_count = 0 THEN 1 ELSE 0 END,
+            inbound_revision = conversations.inbound_revision + 1,
             last_user_message_at = CURRENT_TIMESTAMP,
             updated_at = CURRENT_TIMESTAMP,
             archived_at = NULL,
@@ -213,25 +216,25 @@ def mark_all_read(db_path: Path) -> int:
         conn.execute("BEGIN IMMEDIATE")
         cursor = conn.execute(
             "UPDATE conversations SET last_read_seq=last_inbound_seq, unread_count=0 "
-            "WHERE unread_count>0"
+            "WHERE unread_count>0 AND archived_at IS NULL"
         )
         conn.commit()
         return cursor.rowcount
 
 
-def archive(db_path: Path, chat_id: int, through_seq: int) -> str:
+def archive(db_path: Path, chat_id: int, expected_revision: int) -> str:
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT last_inbound_seq,archived_at FROM conversations WHERE chat_id=?", (chat_id,),
+            "SELECT last_inbound_seq,inbound_revision,archived_at FROM conversations WHERE chat_id=?", (chat_id,),
         ).fetchone()
         if not row:
             return "missing"
         if row["archived_at"] is not None:
             return "archived"
-        if int(row["last_inbound_seq"]) != through_seq:
+        if int(row["inbound_revision"]) != expected_revision:
             return "changed"
-        mark_read_in_connection(conn, chat_id, through_seq)
+        mark_read_in_connection(conn, chat_id, int(row["last_inbound_seq"]))
         conn.execute("UPDATE conversations SET archived_at=CURRENT_TIMESTAMP WHERE chat_id=?", (chat_id,))
         conn.execute("DELETE FROM admin_states WHERE target_chat_id=?", (chat_id,))
         conn.commit()
@@ -242,7 +245,7 @@ def get(db_path: Path, chat_id: int) -> sqlite3.Row | None:
     return database.fetchone(
         db_path,
         """
-        SELECT chat_id, owner_admin_id, status, unread_count, last_inbound_seq, last_read_seq, archived_at,
+        SELECT chat_id, owner_admin_id, status, unread_count, last_inbound_seq, last_read_seq, inbound_revision, archived_at,
                last_user_message_at, last_admin_reply_at,
                updated_at, closed_at
         FROM conversations

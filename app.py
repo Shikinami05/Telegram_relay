@@ -9,6 +9,7 @@ import sqlite3
 import time
 from contextlib import AbstractContextManager, asynccontextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from tg_bot.config import (
     load_settings,
 )
 from tg_bot import database, keyboards, ui
+from tg_bot.admin_panel import build_admin_panel
 from tg_bot.keyboards import ButtonSpec
 from tg_bot.models import TelegramSendResult
 from tg_bot.repositories import access as access_repository
@@ -36,7 +38,8 @@ from tg_bot.services import moderation as moderation_service
 from tg_bot.services.ai_settings import AISettingsController
 from tg_bot.services.moderation_ui import ModerationInbox
 from tg_bot.telegram import TelegramAPIError, request as telegram_request
-from tg_bot.text import escape_html_limited, html_to_plain_text, truncate_text, utf16_length
+from tg_bot.text import (NOTIFICATION_TEXT_LIMIT, escape_html_limited, html_to_plain_text,
+                         needs_full_text, truncate_text, utf16_length)
 
 if os.name == "posix":
     os.umask(0o077)
@@ -569,6 +572,10 @@ def is_owner(user_id: int) -> bool:
     return user_id in OWNER_IDS
 
 
+app.include_router(build_admin_panel(lambda: DB_PATH, lambda: SETTINGS.admin_panel_url,
+                                     lambda: BOT_TOKEN, is_admin))
+
+
 def add_admin_audit(
     admin_id: int,
     action: str,
@@ -626,6 +633,8 @@ def message_content(message: dict[str, Any]) -> str:
     if "photo" in message:
         kind = "[圖片]"
         return f"{kind} {caption}".strip()
+    if "animation" in message:
+        return f"[動畫] {caption}".strip()
     if "document" in message:
         document = message["document"]
         filename = document.get("file_name") or "檔案"
@@ -636,13 +645,13 @@ def message_content(message: dict[str, Any]) -> str:
         return f"[影片] {caption}".strip()
     if "audio" in message:
         return f"[音訊] {caption}".strip()
-    if "animation" in message:
-        return f"[動畫] {caption}".strip()
     if "video_note" in message:
         return "[影片訊息]"
     if "sticker" in message:
         emoji = str(message.get("sticker", {}).get("emoji") or "")
         return f"[貼圖] {emoji}".strip()
+    if "venue" in message:
+        return f"[場地] {message['venue'].get('title', '')}".strip()
     if "location" in message:
         return "[位置]"
     if "contact" in message:
@@ -653,6 +662,9 @@ def message_content(message: dict[str, Any]) -> str:
             if value
         ).strip()
         return f"[聯絡人] {name}".strip()
+    for kind in ("poll", "dice", "game", "invoice", "paid_media", "story", "checklist", "giveaway"):
+        if kind in message:
+            return f"[非文字訊息：{kind}]"
     return "[非文字訊息]"
 
 
@@ -660,13 +672,15 @@ def message_kind(message: dict[str, Any]) -> str:
     for kind in (
         "text",
         "photo",
+        "animation",
         "document",
         "voice",
         "video",
         "audio",
-        "animation",
         "video_note",
         "sticker",
+        "venue",
+        "poll",
         "location",
         "contact",
     ):
@@ -850,8 +864,8 @@ def blacklist_user(chat_id: int, admin_id: int, reason: str = "") -> None:
     access_repository.blacklist(DB_PATH, chat_id, admin_id, reason)
 
 
-def unblacklist_user(chat_id: int) -> None:
-    access_repository.unblacklist(DB_PATH, chat_id)
+def unblacklist_user(chat_id: int, admin_id: int | None = None) -> None:
+    access_repository.unblacklist(DB_PATH, chat_id, admin_id)
 
 
 def set_admin_state(admin_id: int, target_chat_id: int) -> None:
@@ -1001,6 +1015,8 @@ def format_conversation_queue(
 def format_user_detail(chat_id: int, *, active_reply: bool = False, unread: int | None = None) -> str:
     user = user_repository.get(DB_PATH, chat_id)
     if not user:
+        if is_blacklisted(chat_id):
+            return f"<b>已封鎖聯絡人</b>\n\nID：<code>{chat_id}</code>\n尚無已接收的留言。"
         return "<b>使用者詳情</b>\n\n未找到該聯絡人。"
     username = f"@{escape_html_limited(str(user['username']), 80)}" if user["username"] else "未設定"
     conversation = get_conversation(chat_id)
@@ -1114,7 +1130,14 @@ async def show_contact(
     mark_seen: bool = True,
 ) -> None:
     if not user_repository.get(DB_PATH, chat_id):
-        await send_message(admin_id, "未找到該聯絡人。")
+        if not is_blacklisted(chat_id):
+            await send_message(admin_id, "未找到該聯絡人。")
+            return
+        clear_admin_state(admin_id)
+        await present_admin_view(admin_id, format_user_detail(chat_id), inline_keyboard([
+            [("解除封鎖", f"unblacklist:{chat_id}:blocked:{page}", "success")],
+            [("返回封鎖名單", f"settings:blocked:{page}"), (ui.HOME, "admin:dashboard")],
+        ]), callback)
         return
     previous_target = get_admin_state(admin_id)
     active = not is_blacklisted(chat_id) and (activate_reply or previous_target == chat_id)
@@ -1143,6 +1166,11 @@ async def show_settings(admin_id: int, callback: dict[str, Any] | None = None) -
     if is_owner(admin_id):
         rows.append([("防廣告", "ai:panel")])
     rows.append([(ui.HOME, "admin:dashboard"), (ui.REFRESH, "settings:panel")])
+    markup = inline_keyboard(rows)
+    if is_admin(admin_id) and SETTINGS.admin_panel_url:
+        markup["inline_keyboard"].insert(0, [
+            {"text": "管理後台", "web_app": {"url": SETTINGS.admin_panel_url}, "style": "primary"},
+        ])
     blocked = db_fetchone("SELECT COUNT(*) AS count FROM blacklists")["count"]
     await present_admin_view(
         admin_id, "<b>聊天設定</b>\n\n"
@@ -1153,7 +1181,7 @@ async def show_settings(admin_id: int, callback: dict[str, Any] | None = None) -
         "刪除會話只整理列表；封鎖才會停止接收對方的留言。\n\n"
         f"<b>留言保護</b>\n目前模式：{SETTINGS.moderation_mode_label}\n"
         "已有暫存留言保留在暫存區，不會因切換模式而自動刪除。",
-        inline_keyboard(rows), callback,
+        markup, callback,
     )
 
 
@@ -1205,10 +1233,8 @@ def persist_user_event(
         title=title,
         edited=edited,
         admin_ids=ADMIN_IDS,
-        include_content_delivery=(
-            source_message.get("text") is None
-            and can_copy_message(source_message)
-        ),
+        include_content_delivery=(needs_full_text(source_message) if source_message.get("text")
+                                  else can_copy_message(source_message)),
     )
 
 
@@ -1218,9 +1244,10 @@ def format_admin_delivery_message(delivery: sqlite3.Row) -> str:
     if not user:
         raise RuntimeError("administrator delivery user record is missing")
     history = format_history(chat_id, limit=3, exclude_message_id=int(delivery["source_message_id"]), max_chars=1000)
+    edited = "（已編輯）" if delivery["title"] == "使用者修改了訊息" else ""
     return (
-        f"<b>{escape_html_limited(row_user_label(user), 100)}</b>\n\n"
-        f"{escape_html_limited(str(delivery['content_summary']), 1700)}\n\n"
+        f"<b>{escape_html_limited(row_user_label(user), 100)}{edited}</b>\n\n"
+        f"{escape_html_limited(str(delivery['content_summary']), NOTIFICATION_TEXT_LIMIT)}\n\n"
         f"<b>最近聊天</b>\n{history}"
     )
 
@@ -1277,6 +1304,12 @@ async def alert_admin_delivery_failure(delivery: sqlite3.Row) -> bool:
 
 
 async def process_admin_delivery(delivery: sqlite3.Row) -> None:
+    if is_blacklisted(int(delivery["user_chat_id"])):
+        db_execute("UPDATE admin_deliveries SET status='canceled', updated_at=CURRENT_TIMESTAMP "
+                   "WHERE id=? AND status='sending'", (delivery["id"],))
+        return
+    if not db_fetchone("SELECT 1 FROM admin_deliveries WHERE id=? AND status='sending'", (delivery["id"],)):
+        return
     event = db_fetchone("SELECT conversation_seq FROM inbound_events WHERE update_id=?", (delivery["update_id"],))
     read_through = int(event["conversation_seq"]) if event else 0
     reviewed = moderation_repository.get(DB_PATH, int(delivery["update_id"]))
@@ -1286,7 +1319,7 @@ async def process_admin_delivery(delivery: sqlite3.Row) -> None:
 
     async def copy_reviewed(to_chat_id: int, from_chat_id: int, message_id: int) -> TelegramSendResult:
         if not reviewed:
-            return await copy_message(to_chat_id, from_chat_id, message_id)
+            return await copy_message(to_chat_id, from_chat_id, message_id, rate_limit_retries=0)
         try:
             method, payload = moderation_service.delivery_payload(json.loads(reviewed["snapshot"]), to_chat_id)
             return telegram_send_result(await tg(method, payload))
@@ -1295,7 +1328,7 @@ async def process_admin_delivery(delivery: sqlite3.Row) -> None:
 
     await admin_delivery_service.process_delivery(
         delivery,
-        send_message,
+        partial(send_message, rate_limit_retries=0),
         copy_reviewed,
         format_admin_delivery_message,
         lambda chat_id, viewer_admin_id: admin_user_keyboard(
@@ -1407,41 +1440,13 @@ def normalize_command_text(text: str) -> str:
 
 
 async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
-    user = message["from"]
     chat_id = int(message["chat"]["id"])
-    text = message_content(message)
-    message_id = int(message["message_id"])
-
     if is_blacklisted(chat_id):
-        upsert_user(user, text)
-        allowed, _, _ = check_user_rate_limit(chat_id)
-        if allowed:
-            add_message_log(
-                chat_id,
-                "user",
-                chat_id,
-                f"[封鎖名單攔截] {text}",
-                telegram_message_id=message_id,
-            )
-        return
-
-    upsert_user(user, "[待接收]" if AI_MODERATION_ENABLED or SETTINGS.spam_rules_enabled else text)
-
-    command_text = normalize_command_text(message.get("text") or "")
-    if command_text == "/start" or command_text.startswith("/start "):
-        await send_welcome(chat_id)
         return
 
     allowed, should_notify, retry_after = check_user_rate_limit(chat_id)
     if not allowed:
         if should_notify:
-            add_message_log(
-                chat_id,
-                "user",
-                chat_id,
-                f"[頻率限制] {text}",
-                telegram_message_id=message_id,
-            )
             await send_message(
                 chat_id,
                 f"傳送得太快了，請等待約 {retry_after} 秒後再試。",
@@ -1449,13 +1454,22 @@ async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
             )
         return
 
+    command_text = normalize_command_text(message.get("text") or "")
+    if command_text.strip() == "/myid":
+        await send_message(chat_id, f"你的 Telegram ID：<code>{chat_id}</code>")
+        return
+    if command_text == "/start" or command_text.startswith("/start "):
+        await send_welcome(chat_id)
+        return
+
+    text = message_content(message)
     if AI_MODERATION_ENABLED or SETTINGS.spam_rules_enabled:
         await enqueue_moderation(message, update_id, text, edited=False)
         return
 
     persist_user_event(
         update_id,
-        user,
+        message["from"],
         text,
         message,
         event_type="message",
@@ -1469,12 +1483,9 @@ async def handle_user_message(message: dict[str, Any], update_id: int) -> None:
 async def handle_user_edited_message(message: dict[str, Any], update_id: int) -> None:
     user = message["from"]
     chat_id = int(message["chat"]["id"])
-    message_id = int(message["message_id"])
-    text = message_content(message)
-
-    if is_blacklisted(chat_id) or text == "/start":
+    command_text = normalize_command_text(message.get("text") or "")
+    if is_blacklisted(chat_id) or command_text.strip() in {"/start", "/myid"} or command_text.startswith("/start "):
         return
-    upsert_user(user, "[待接收]" if AI_MODERATION_ENABLED or SETTINGS.spam_rules_enabled else text)
 
     allowed, should_notify, retry_after = check_user_rate_limit(chat_id)
     if not allowed:
@@ -1486,6 +1497,7 @@ async def handle_user_edited_message(message: dict[str, Any], update_id: int) ->
             )
         return
 
+    text = message_content(message)
     if AI_MODERATION_ENABLED or SETTINGS.spam_rules_enabled:
         await enqueue_moderation(message, update_id, text, edited=True)
         return
@@ -1838,7 +1850,7 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
             await present_admin_view(
                 admin_id, f"<b>刪除所有會話？</b>\n\n目前列出的 {count} 個會話將從所有管理員的列表移除，"
                 "並退出相應的持續回覆。\n\n<b>保留的內容</b>\n聊天記錄、原生 Reply 對應與 Telegram 訊息都會保留，"
-                "不會解除封鎖或刪除暫存留言。\n\n<b>新留言保護</b>\n確認期間新增或收到新留言的會話不會被刪除；"
+                "不會解除封鎖或刪除暫存留言。\n\n<b>留言保護</b>\n確認期間新增、收到新留言或編輯的會話不會被刪除；"
                 "已移除的會話在對方再次留言後會恢復。\n\n確認有效期為 3 分鐘。",
                 inline_keyboard([[("確認刪除所有會話", f"cleanup:confirm:{token}", "danger")],
                                  [("保留所有會話", f"cleanup:cancel:{token}")],
@@ -1852,7 +1864,7 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
             return
         result = conversation_repository.finish_cleanup(DB_PATH, admin_id, token, cancel=operation == "cancel")
         if result.status == "archived":
-            notice = f"已移除 {result.archived} 個會話；保留 {result.preserved} 個新增或有新留言的會話。聊天記錄未刪除。"
+            notice = f"已移除 {result.archived} 個會話；保留 {result.preserved} 個新增或更新的會話。聊天記錄未刪除。"
         elif result.status == "canceled":
             notice = "已取消，所有會話與未讀狀態都保留。"
         else:
@@ -1931,7 +1943,7 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
             await answer_callback_query(callback_id, "頁面無效")
             return
         chat_id, queue_name, page = context
-        if not user_repository.get(DB_PATH, chat_id):
+        if not user_repository.get(DB_PATH, chat_id) and not is_blacklisted(chat_id):
             await answer_callback_query(callback_id, "聯絡人不存在")
             return
         if action == "reply_start" and is_blacklisted(chat_id):
@@ -1977,16 +1989,22 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
                 await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page, mark_seen=False)
         return
     if action == "delete_confirm":
-        parts = value.split(":")
-        if len(parts) != 2 or any(not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts):
+        raw_id, _, revision = value.partition(":")
+        if revision.isascii() and revision.isdigit():
+            await answer_callback_query(callback_id, "此確認已失效，請重新打開刪除確認")
+            return
+        parts = (raw_id, revision.removeprefix("r"))
+        if not revision.startswith("r") or any(
+            not part.isascii() or not part.isdigit() or len(part) > 18 for part in parts
+        ):
             await answer_callback_query(callback_id, "參數無效")
             return
-        chat_id, through = map(int, parts)
-        result = conversation_repository.archive(DB_PATH, chat_id, through)
+        chat_id, expected_revision = map(int, parts)
+        result = conversation_repository.archive(DB_PATH, chat_id, expected_revision)
         if result == "changed":
-            await answer_callback_query(callback_id, "有新留言，未刪除會話")
+            await answer_callback_query(callback_id, "有新留言或編輯，未刪除會話")
             await present_admin_view(
-                admin_id, "<b>會話已更新</b>\n\n確認期間收到了新留言，本次未刪除，也未標記新留言為已讀。",
+                admin_id, "<b>會話已更新</b>\n\n確認期間收到了新留言或編輯，本次未刪除，也未變更已讀狀態。",
                 inline_keyboard([[("查看新留言", f"detail:{chat_id}")], [("返回聊天", "queue:all:1")]]), callback,
             )
         elif result == "archived":
@@ -2011,6 +2029,9 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
         return
     chat_id, queue_name, page = context
     suffix = f"{chat_id}:{queue_name}:{page}"
+    if action in {"blacklist", "blacklist_confirm"} and is_admin(chat_id):
+        await answer_callback_query(callback_id, "無法封鎖管理員或負責人")
+        return
     if not user_repository.get(DB_PATH, chat_id) and not is_blacklisted(chat_id):
         await answer_callback_query(callback_id, "聯絡人不存在")
         return
@@ -2051,7 +2072,7 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
             "會從所有管理員的聊天列表移除，並退出針對該聯絡人的持續回覆。\n\n"
             "聊天記錄與原生 Reply 對應關係仍會保留；不會刪除 Telegram 訊息或封鎖對方。"
             "對方再次留言後，會話會自動重新出現。",
-            inline_keyboard([[("確認刪除會話", f"delete_confirm:{chat_id}:{row['last_inbound_seq']}", "danger")],
+            inline_keyboard([[("確認刪除會話", f"delete_confirm:{chat_id}:r{row['inbound_revision']}", "danger")],
                              [("保留會話", f"more:{suffix}")]]), callback,
         )
     elif action == "blacklist":
@@ -2067,15 +2088,15 @@ async def dispatch_callback(callback: dict[str, Any]) -> None:
         await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page)
     elif action == "blacklist_confirm":
         blacklist_user(chat_id, admin_id, "管理員確認")
-        clear_admin_states_for_target(chat_id)
-        add_admin_audit(admin_id, "blacklist_add", chat_id)
         await answer_callback_query(callback_id, "已封鎖")
         await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page, mark_seen=False)
     elif action == "unblacklist":
-        unblacklist_user(chat_id)
-        add_admin_audit(admin_id, "blacklist_remove", chat_id)
+        unblacklist_user(chat_id, admin_id)
         await answer_callback_query(callback_id, "已解除封鎖")
-        await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page)
+        if user_repository.get(DB_PATH, chat_id):
+            await show_contact(admin_id, chat_id, callback, queue_name=queue_name, page=page)
+        else:
+            await show_blocked_contacts(admin_id, page, callback)
     else:
         await answer_callback_query(callback_id, "該按鈕已失效，請打開首頁")
 

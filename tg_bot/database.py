@@ -258,6 +258,7 @@ def initialize(db_path: Path) -> None:
         conversation_columns = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)")}
         ensure_column(conn, "conversations", "last_inbound_seq", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(conn, "conversations", "last_read_seq", "INTEGER NOT NULL DEFAULT 0")
+        ensure_column(conn, "conversations", "inbound_revision", "INTEGER NOT NULL DEFAULT 0")
         ensure_column(conn, "conversations", "archived_at", "DATETIME")
         if "last_inbound_seq" not in conversation_columns:
             conn.execute("UPDATE conversations SET last_inbound_seq = MAX(unread_count, 0)")

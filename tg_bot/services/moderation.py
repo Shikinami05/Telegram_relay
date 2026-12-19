@@ -19,8 +19,8 @@ from tg_bot.services.moderation_prompt import PROMPT_VERSION, REASON_LABELS, SYS
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 MEDIA_METHODS = {
-    "photo": "sendPhoto", "video": "sendVideo", "document": "sendDocument",
-    "audio": "sendAudio", "voice": "sendVoice", "animation": "sendAnimation",
+    "photo": "sendPhoto", "video": "sendVideo", "animation": "sendAnimation",
+    "audio": "sendAudio", "voice": "sendVoice", "document": "sendDocument",
     "sticker": "sendSticker", "video_note": "sendVideoNote",
 }
 
@@ -35,7 +35,7 @@ class Verdict:
 
 def snapshot(message: dict[str, Any]) -> dict[str, Any]:
     fields = {"text", "caption", "entities", "caption_entities", "location", "contact", "date", "edit_date",
-              "has_protected_content", *MEDIA_METHODS}
+              "has_protected_content", "has_media_spoiler", "venue", *MEDIA_METHODS}
     result = {key: message[key] for key in fields if key in message}
     result["from"] = {key: message["from"][key]
                       for key in ("id", "first_name", "last_name", "username")
@@ -110,9 +110,17 @@ def delivery_payload(message: dict[str, Any], chat_id: int) -> tuple[str, dict[s
             continue
         media = message[kind][-1] if kind == "photo" else message[kind]
         payload[kind] = media["file_id"]
+        if kind in {"photo", "video", "animation"} and message.get("has_media_spoiler"):
+            payload["has_spoiler"] = True
         if kind not in {"sticker", "video_note"} and message.get("caption"):
             payload.update(caption=message["caption"], caption_entities=message.get("caption_entities", []))
         return method, payload
+    if "venue" in message:
+        venue = message["venue"]
+        payload.update({key: venue["location"][key] for key in ("latitude", "longitude")})
+        payload.update({key: venue[key] for key in ("title", "address", "foursquare_id", "foursquare_type",
+                                                    "google_place_id", "google_place_type") if key in venue})
+        return "sendVenue", payload
     if "location" in message:
         payload.update({key: message["location"][key] for key in ("latitude", "longitude")})
         return "sendLocation", payload
@@ -127,7 +135,7 @@ async def process_job(db_path: Path, job: sqlite3.Row, client: httpx.AsyncClient
                       settings: Settings, admin_ids: set[int]) -> bool:
     update_id = int(job["update_id"])
     if access.is_blacklisted(db_path, int(job["chat_id"])):
-        moderation.hold(db_path, update_id, "使用者已在封鎖名單中")
+        moderation.mark_blocked(db_path, update_id)
         return False
     text = review_text(json.loads(job["snapshot"]))
     provider = ""

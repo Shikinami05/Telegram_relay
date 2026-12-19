@@ -1,10 +1,29 @@
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from tg_bot.ai_providers import MODEL_PATTERN, PROVIDERS, normalize_model
+
+
+ADMIN_PANEL_PATH = "/tg/admin"
+
+
+def admin_panel_url(webhook_url: str) -> str:
+    try:
+        parts = urlsplit(webhook_url)
+        port = parts.port
+    except ValueError:
+        raise RuntimeError("ADMIN_PANEL_ENABLED requires a valid HTTPS WEBHOOK_URL") from None
+    if (parts.scheme != "https" or not parts.hostname or not re.fullmatch(r"[a-z0-9.-]+", parts.hostname)
+            or not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]+)?", parts.netloc)
+            or port not in {None, 443, 8443} or parts.path != "/tg/webhook" or parts.query or parts.fragment
+            or any(char.isspace() for char in webhook_url)):
+        raise RuntimeError("ADMIN_PANEL_ENABLED requires a valid HTTPS WEBHOOK_URL")
+    return urlunsplit(("https", parts.netloc, ADMIN_PANEL_PATH, "", ""))
 
 
 def env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -87,6 +106,7 @@ class Settings:
     ai_model: str = ""
     moderation_media_policy: str = "hold"
     spam_rules_enabled: bool = True
+    admin_panel_url: str = ""
 
     @property
     def moderation_mode_label(self) -> str:
@@ -189,4 +209,5 @@ def load_settings(base_dir: Path) -> Settings:
         ai_model=ai_model,
         moderation_media_policy=media_policy,
         spam_rules_enabled=env_bool("SPAM_RULES_ENABLED", True),
+        admin_panel_url=admin_panel_url(os.getenv("WEBHOOK_URL", "")) if env_bool("ADMIN_PANEL_ENABLED") else "",
     )

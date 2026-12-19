@@ -342,6 +342,7 @@ class AISettingsController:
             await self.panel(admin_id)
             return True
         reply = message.get("reply_to_message") or {}
+        # Even expired prompts must intercept direct replies that may contain a key.
         session = moderation.config_input(self.db_path(), admin_id, reply.get("message_id", 0))
         if not session and not reply and pending and not command.startswith("/"):
             session = pending

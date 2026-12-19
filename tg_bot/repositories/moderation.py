@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from tg_bot import database
-from tg_bot.repositories import inbound
+from tg_bot.repositories import access, inbound
+from tg_bot.text import needs_full_text
 
 
 def enqueue(db_path: Path, update_id: int, chat_id: int, message_id: int,
@@ -74,6 +75,11 @@ def reserve_request(db_path: Path, update_id: int, daily_limit: int) -> bool:
         return True
 
 
+def mark_blocked(db_path: Path, update_id: int) -> None:
+    database.execute(db_path, "UPDATE moderation_jobs SET status='blocked',updated_at=CURRENT_TIMESTAMP "
+                     "WHERE update_id=? AND status='running'", (update_id,))
+
+
 def hold(db_path: Path, update_id: int, reason: str, verdict: str = "error") -> None:
     database.execute(db_path, "UPDATE moderation_jobs SET status='held',reason=?,verdict=?,updated_at=CURRENT_TIMESTAMP "
                      "WHERE update_id=? AND status='running'", (reason, verdict, update_id))
@@ -137,12 +143,13 @@ def approve(db_path: Path, update_id: int, admin_ids: set[int], admin_id: int | 
         message = json.loads(row["snapshot"])
         edited = bool(row["edited"])
         has_media = bool({"photo", "video", "document", "audio", "voice", "animation",
-                          "sticker", "video_note", "location", "contact"}.intersection(message))
+                          "sticker", "video_note", "venue", "location", "contact"}.intersection(message))
         inbound.persist_event(
             db_path, update_id, message["from"], row["summary"], row["chat_id"], row["message_id"],
             event_type="edited_message" if edited else "message", title="使用者修改了訊息" if edited else "收到使用者訊息",
             edited=edited, admin_ids=admin_ids,
-            include_content_delivery=has_media and not bool(message.get("text")), connection=conn,
+            include_content_delivery=needs_full_text(message) if message.get("text") else has_media,
+            connection=conn,
         )
         conn.execute("UPDATE moderation_jobs SET status='approved',decided_by=?,updated_at=CURRENT_TIMESTAMP WHERE update_id=?",
                      (admin_id, update_id))
@@ -163,10 +170,7 @@ def block(db_path: Path, update_id: int, admin_id: int) -> bool:
         conn.execute("INSERT INTO blacklists(chat_id,reason,created_by) VALUES(?,'廣告審核確認',?) "
                      "ON CONFLICT(chat_id) DO UPDATE SET reason=excluded.reason,created_by=excluded.created_by",
                      (chat_id, admin_id))
-        conn.execute("UPDATE moderation_jobs SET status='blocked',decided_by=?,updated_at=CURRENT_TIMESTAMP "
-                     "WHERE chat_id=? AND status IN ('held','queued','running')", (admin_id, chat_id))
-        conn.execute("UPDATE admin_deliveries SET status='canceled' WHERE user_chat_id=? AND status IN ('pending','failed')", (chat_id,))
-        conn.execute("DELETE FROM admin_states WHERE target_chat_id=?", (chat_id,))
+        access.stop_contact_in_connection(conn, chat_id, admin_id)
         conn.execute("INSERT INTO admin_audit_logs(admin_id,action,target_chat_id,details) VALUES(?,'moderation_block',?,?)",
                      (admin_id, chat_id, f"update_id={update_id}"))
         conn.commit()
@@ -236,8 +240,14 @@ def config_input(db_path: Path, admin_id: int, prompt_id: int) -> sqlite3.Row | 
 
 
 def pending_config_input(db_path: Path, admin_id: int) -> sqlite3.Row | None:
-    return database.fetchone(db_path, "SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
-                             "ORDER BY prompt_id DESC LIMIT 1", (admin_id,))
+    now = int(time.time())
+    with database.connect(db_path) as conn:
+        conn.execute("UPDATE admin_config_inputs SET status='expired' "
+                     "WHERE admin_id=? AND status='pending' AND expires_at<?", (admin_id, now))
+        row = conn.execute("SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
+                           "AND expires_at>=? ORDER BY prompt_id DESC LIMIT 1", (admin_id, now)).fetchone()
+        conn.commit()
+        return row
 
 
 def consume_config_input(db_path: Path, admin_id: int, prompt_id: int) -> bool:

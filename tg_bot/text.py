@@ -1,5 +1,16 @@
 import html
 from html.parser import HTMLParser
+from typing import Any
+
+
+NOTIFICATION_TEXT_LIMIT = 1700
+
+
+def needs_full_text(message: dict[str, Any]) -> bool:
+    text = message.get("text")
+    return bool(text) and (
+        bool(message.get("entities")) or utf16_length(html.escape(text)) > NOTIFICATION_TEXT_LIMIT
+    )
 
 
 class PlainTextHTMLParser(HTMLParser):

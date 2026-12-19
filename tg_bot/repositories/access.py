@@ -85,36 +85,78 @@ def is_blacklisted(db_path: Path, chat_id: int) -> bool:
     ) is not None
 
 
+def stop_contact_in_connection(conn: sqlite3.Connection, chat_id: int, admin_id: int) -> None:
+    conn.execute("UPDATE admin_deliveries SET status='canceled', updated_at=CURRENT_TIMESTAMP "
+                 "WHERE user_chat_id=? AND status IN ('pending','failed','unknown','sending')", (chat_id,))
+    conn.execute("UPDATE moderation_jobs SET status='blocked',decided_by=?,updated_at=CURRENT_TIMESTAMP "
+                 "WHERE chat_id=? AND status IN ('held','queued','running')", (admin_id, chat_id))
+    conn.execute("UPDATE conversations SET last_read_seq=last_inbound_seq, unread_count=0 WHERE chat_id=?",
+                 (chat_id,))
+    conn.execute("DELETE FROM admin_states WHERE target_chat_id=?", (chat_id,))
+
+
 def blacklist(
     db_path: Path,
     chat_id: int,
     admin_id: int,
     reason: str = "",
-) -> None:
+) -> bool:
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
+        inserted = conn.execute(
             """
             INSERT INTO blacklists (chat_id, reason, created_by)
             VALUES (?, ?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET
-                reason = excluded.reason,
-                created_by = excluded.created_by,
-                created_at = CURRENT_TIMESTAMP
+            ON CONFLICT(chat_id) DO NOTHING
             """,
             (chat_id, reason, admin_id),
         )
-        conn.execute("UPDATE admin_deliveries SET status='canceled' WHERE user_chat_id=? AND status IN ('pending','failed')", (chat_id,))
-        conn.execute("UPDATE moderation_jobs SET status='blocked' WHERE chat_id=? AND status IN ('queued','running','held')", (chat_id,))
-        conn.execute("DELETE FROM admin_states WHERE target_chat_id=?", (chat_id,))
+        if not inserted.rowcount:
+            return False
+        stop_contact_in_connection(conn, chat_id, admin_id)
+        conn.execute("INSERT INTO admin_audit_logs(admin_id,action,target_chat_id) VALUES(?,'blacklist_add',?)",
+                     (admin_id, chat_id))
         conn.commit()
+        return True
 
 
-def unblacklist(db_path: Path, chat_id: int) -> None:
-    database.execute(
+def unblacklist(db_path: Path, chat_id: int, admin_id: int | None = None) -> bool:
+    with database.connect(db_path) as conn:
+        removed = conn.execute("DELETE FROM blacklists WHERE chat_id = ?", (chat_id,)).rowcount
+        if removed and admin_id is not None:
+            conn.execute("INSERT INTO admin_audit_logs(admin_id,action,target_chat_id) VALUES(?,'blacklist_remove',?)",
+                         (admin_id, chat_id))
+        conn.commit()
+        return bool(removed)
+
+
+def list_managed_contacts(
+    db_path: Path, *, blocked_only: bool, search: str, limit: int, offset: int,
+) -> list[sqlite3.Row]:
+    if blocked_only:
+        source = ("FROM blacklists b LEFT JOIN users u ON u.chat_id=b.chat_id "
+                  "LEFT JOIN conversations c ON c.chat_id=b.chat_id")
+        chat_id = "b.chat_id"
+        condition = "1=1"
+        order = "b.created_at DESC,b.chat_id DESC"
+    else:
+        source = ("FROM conversations c LEFT JOIN users u ON u.chat_id=c.chat_id "
+                  "LEFT JOIN blacklists b ON b.chat_id=c.chat_id")
+        chat_id = "c.chat_id"
+        condition = "c.archived_at IS NULL"
+        order = "c.updated_at DESC,c.chat_id DESC"
+    return database.fetchall(
         db_path,
-        "DELETE FROM blacklists WHERE chat_id = ?",
-        (chat_id,),
+        f"""SELECT {chat_id} AS chat_id, u.username, u.first_name, u.last_name,
+                   COALESCE(c.unread_count, 0) AS unread_count,
+                   b.chat_id IS NOT NULL AS blocked, b.created_at AS blocked_at
+            {source}
+            WHERE {condition} AND (?='' OR
+                instr(lower(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')), lower(?))>0 OR
+                instr(lower(COALESCE(u.username,'')), lower(?))>0 OR
+                CAST({chat_id} AS TEXT)=?)
+            ORDER BY {order} LIMIT ? OFFSET ?""",
+        (search, search, search, search, limit, offset),
     )
 
 

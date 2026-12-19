@@ -67,6 +67,20 @@ require_clean_git_checkout() {
     fi
 }
 
+bot_health_matches() {
+    local python_bin="$1" expected_version="$2" response
+    response="$(curl --fail --silent --max-time 2 http://127.0.0.1:9000/healthz)" || return 1
+    "$python_bin" -c '
+import json
+import sys
+try:
+    health = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(not (isinstance(health, dict) and health.get("ok") is True and health.get("version") == sys.argv[1]))
+' "$expected_version" <<< "$response"
+}
+
 resolve_release_tag() {
     local project_dir="$1"
     local requested_version="$2"
