@@ -17,7 +17,6 @@ ADMIN_COMMANDS = [
     {"command": "myid", "description": "查看自己的 Telegram ID"},
     {"command": "settings", "description": "打開設定"},
 ]
-OWNER_COMMANDS = list(ADMIN_COMMANDS)
 
 
 def parse_api_response(method: str, response: httpx.Response) -> dict:
@@ -75,14 +74,12 @@ def configure_command_menus(
             "scope": {"type": "all_private_chats"},
         },
     )
-    for admin_id in sorted(admin_ids):
+    for admin_id in sorted(admin_ids | owner_ids):
         api_post(
             api_base,
             "setMyCommands",
             {
-                "commands": (
-                    OWNER_COMMANDS if admin_id in owner_ids else ADMIN_COMMANDS
-                ),
+                "commands": ADMIN_COMMANDS,
                 "scope": {"type": "chat", "chat_id": admin_id},
             },
         )
@@ -115,12 +112,9 @@ def main() -> None:
         for value in os.getenv("OWNER_IDS", "").split(",")
         if value.strip().lstrip("-").isdigit()
     }
-    if not owner_ids:
-        owner_ids = set(admin_ids)
-    admin_ids |= owner_ids
     if not token:
         raise SystemExit("BOT_TOKEN is missing from .env")
-    if not args.info and not admin_ids:
+    if not args.info and not (admin_ids or owner_ids):
         raise SystemExit("ADMIN_IDS is missing from .env")
 
     api_base = f"https://api.telegram.org/bot{token}"

@@ -12,6 +12,7 @@ import httpx
 from dotenv import dotenv_values
 from fastapi.testclient import TestClient
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -19,6 +20,7 @@ os.environ.setdefault("ADMIN_IDS", "1,2")
 import app
 from scripts import manage_moderation
 from tg_bot import database
+from tg_bot.ai_providers import PROVIDERS
 from tg_bot.config import load_settings
 from tg_bot import moderation_config
 from tg_bot.repositories import moderation as repository
@@ -71,7 +73,7 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
             result = await service.classify(client, "sk-test-private", "deepseek-flash", "hello", 1)
         self.assertEqual(result.verdict, "allow")
         request = calls[0]
-        self.assertEqual(str(request.url), service.DEEPSEEK_URL)
+        self.assertEqual(str(request.url), PROVIDERS["deepseek"].base_url + "/chat/completions")
         payload = json.loads(request.content)
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(payload["thinking"], {"type": "disabled"})
@@ -127,6 +129,57 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(database.fetchall(self.db_path, "SELECT * FROM admin_deliveries"), [])
         self.assertEqual(database.fetchall(self.db_path, "SELECT * FROM message_logs"), [])
         self.assertEqual(send.await_args.args[0], 50)
+
+    async def test_pending_and_held_messages_do_not_replace_the_approved_preview(self):
+        self.enqueue(100, self.message(text="accepted message"))
+        repository.claim_next(self.db_path)
+        self.assertTrue(repository.approve(self.db_path, 100, {1, 2}))
+        with patch.object(app, "send_message", new_callable=AsyncMock):
+            await app.handle_user_message(self.message(message_id=11, text="held advertisement"), 101)
+            await app.handle_user_edited_message(self.message(message_id=10, text="held edit"), 102)
+        repository.claim_next(self.db_path)
+        repository.hold(self.db_path, 101, "spam", "spam")
+        repository.claim_next(self.db_path)
+        repository.hold(self.db_path, 102, "spam", "spam")
+        row = app.get_conversation_queue("all")[0]
+        self.assertEqual(row["last_message"], "accepted message")
+        self.assertEqual(row["unread_count"], 1)
+        self.assertEqual([row["text"] for row in app.get_history(50)], ["accepted message"])
+        self.assertTrue(repository.approve(self.db_path, 102, {1, 2}, admin_id=1))
+        self.assertEqual(app.get_conversation_queue("all")[0]["last_message"], "held edit")
+
+    async def test_blocked_or_rate_limited_input_does_not_pollute_chat_history(self):
+        self.enqueue(100, self.message(text="accepted message"))
+        repository.claim_next(self.db_path)
+        self.assertTrue(repository.approve(self.db_path, 100, {1, 2}))
+        with patch.object(app, "send_message", new_callable=AsyncMock) as send:
+            with patch.object(app, "AI_MODERATION_ENABLED", False), \
+                 patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)), \
+                 patch.object(app, "check_user_rate_limit", return_value=(False, True, 5)):
+                await app.handle_user_message(self.message(message_id=11, text="rate limited"), 101)
+                self.assertIn("傳送得太快", send.await_args.args[1])
+            send.reset_mock()
+            app.blacklist_user(50, 1)
+            await app.handle_user_message(self.message(message_id=12, text="blocked"), 102)
+            send.assert_not_awaited()
+        self.assertEqual(app.get_conversation_queue("all")[0]["last_message"], "accepted message")
+        self.assertEqual([row["text"] for row in app.get_history(50)], ["accepted message"])
+
+    async def test_start_is_rate_limited_and_does_not_modify_chat_preview(self):
+        self.enqueue(100, self.message(text="accepted message"))
+        repository.claim_next(self.db_path)
+        self.assertTrue(repository.approve(self.db_path, 100, {1, 2}))
+        with patch.object(app, "send_message", new_callable=AsyncMock) as send, \
+             patch.object(app, "USER_RATE_LIMIT_COUNT", 1):
+            for update_id in range(101, 104):
+                await app.handle_user_message(
+                    self.message(message_id=update_id, text="/start custom-argument"), update_id
+                )
+        self.assertEqual(send.await_count, 2)
+        self.assertIn("統一留言聊天入口", send.await_args_list[0].args[1])
+        self.assertIn("傳送得太快", send.await_args_list[1].args[1])
+        self.assertEqual(app.get_conversation_queue("all")[0]["last_message"], "accepted message")
+        self.assertEqual([row["text"] for row in app.get_history(50)], ["accepted message"])
 
     async def test_edited_message_is_queued_and_supersedes_previous(self):
         self.enqueue()
@@ -311,6 +364,82 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
                                     ("contact", {"phone_number": "+123", "first_name": "Name"}, "sendContact")]:
             self.assertEqual(service.delivery_payload({field: data}, 1)[0], method)
 
+    async def test_reviewed_text_delivery_keeps_original_entities_full_text_and_reply_mapping(self):
+        link = {"type": "text_link", "offset": 0, "length": 4, "url": "https://example.com/target"}
+        for index, (text, entities) in enumerate([("x" * 4096, []), ("link", [link])]):
+            update = 100 + index
+            message = self.message(message_id=10 + index, text=text, entities=entities)
+            self.enqueue(update, message, edited=True)
+            repository.claim_next(self.db_path)
+            self.assertTrue(repository.approve(self.db_path, update, {1}))
+            message["text"] = "changed after approval"
+            notice = app.claim_next_admin_delivery()
+            self.assertIn("（已編輯）", app.format_admin_delivery_message(notice).splitlines()[0])
+            app.complete_admin_delivery(notice, app.TelegramSendResult(True, message_id=300 + index))
+            content = app.claim_next_admin_delivery()
+            self.assertEqual(content["delivery_kind"], "content")
+            result = {"ok": True, "result": {"message_id": 400 + index}}
+            with patch.object(app, "tg", AsyncMock(return_value=result)) as tg, \
+                 patch.object(app, "copy_message", new_callable=AsyncMock) as copy:
+                await app.process_admin_delivery(content)
+            copy.assert_not_awaited()
+            method, payload = tg.await_args.args
+            self.assertEqual((method, payload["text"], payload["entities"]), ("sendMessage", text, entities))
+            self.assertEqual(app.get_message_link(1, 400 + index)["user_chat_id"], 50)
+
+    async def test_unreviewed_text_copies_only_when_preview_loses_content_or_entities(self):
+        cases = [
+            ("x" * 1700, [], False), ("x" * 1701, [], True), ("&" * 400, [], False),
+            ("https://example.com", [{"type": "url", "offset": 0, "length": 19}], False),
+            ("link", [{"type": "text_link", "offset": 0, "length": 4, "url": "https://example.com"}], True),
+            ("bold", [{"type": "bold", "offset": 0, "length": 4}], True),
+        ]
+        with patch.object(app, "ADMIN_IDS", {1}), patch.object(app, "AI_MODERATION_ENABLED", False), \
+             patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)), \
+             patch.object(app, "send_message", new_callable=AsyncMock):
+            for index, (text, entities, needs_copy) in enumerate(cases):
+                await app.handle_user_message(self.message(message_id=10 + index, text=text, entities=entities), 100 + index)
+                notice = app.claim_next_admin_delivery()
+                self.assertEqual(notice["delivery_kind"], "notification")
+                self.assertNotIn("（已編輯）", app.format_admin_delivery_message(notice))
+                app.complete_admin_delivery(notice, app.TelegramSendResult(True, message_id=300 + index))
+                content = app.claim_next_admin_delivery()
+                if not needs_copy:
+                    self.assertIn(text, app.html_to_plain_text(app.format_admin_delivery_message(notice)))
+                    self.assertIsNone(content)
+                    continue
+                with patch.object(app, "tg", AsyncMock(return_value={"ok": True, "result": {"message_id": 400 + index}})) as tg:
+                    await app.process_admin_delivery(content)
+                tg.assert_awaited_once_with("copyMessage", {"chat_id": 1, "from_chat_id": 50, "message_id": 10 + index})
+
+    def test_snapshot_venue_precedes_location_and_poll_has_explicit_notice(self):
+        location = {"latitude": 1, "longitude": 2}
+        venue = {"location": location, "title": "Hall", "address": "Street", "google_place_id": "abc"}
+        self.held(message=self.message(text=None, venue=venue, location=location))
+        self.assertTrue(repository.approve(self.db_path, 100, {1}, 1))
+        self.assertIsNotNone(database.fetchone(self.db_path, "SELECT id FROM admin_deliveries WHERE delivery_kind='content'"))
+        method, payload = service.delivery_payload(json.loads(repository.get(self.db_path, 100)["snapshot"]), 1)
+        self.assertEqual(method, "sendVenue")
+        self.assertEqual(payload, {"chat_id": 1, **location, "title": "Hall", "address": "Street", "google_place_id": "abc"})
+        self.held(101, self.message(message_id=11, text=None, poll={"question": "test"}))
+        self.assertTrue(repository.approve(self.db_path, 101, {1}, 1))
+        rows = database.fetchall(self.db_path, "SELECT * FROM admin_deliveries WHERE update_id=101")
+        self.assertEqual([row["delivery_kind"] for row in rows], ["notification"])
+        self.assertIn("[非文字訊息：投票]", app.format_admin_delivery_message(rows[0]))
+
+    def test_reviewed_spoilers_keep_correct_method_caption_and_entities(self):
+        for kind, method in (("photo", "sendPhoto"), ("video", "sendVideo"), ("animation", "sendAnimation")):
+            media = {"file_id": "file"}
+            fields = {kind: [media] if kind == "photo" else media}
+            if kind == "animation":
+                fields["document"] = media
+            entities = [{"type": "bold", "offset": 0, "length": 4}]
+            message = self.message(text=None, **fields, caption="test", caption_entities=entities, has_media_spoiler=True)
+            name, payload = service.delivery_payload(service.snapshot(message), 1)
+            self.assertEqual(name, method)
+            self.assertTrue(payload["has_spoiler"])
+            self.assertEqual((payload["caption"], payload["caption_entities"]), ("test", entities))
+
     async def test_delivery_uses_snapshot_not_copy_message(self):
         self.held(message=self.message(text=None, photo=[{"file_id": "old-file"}], caption="approved"))
         repository.approve(self.db_path, 100, {1}, 1)
@@ -324,6 +453,23 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tg.await_args.args[1]["photo"], "old-file")
         self.assertEqual(app.get_message_link(1, 456)["user_chat_id"], 50)
 
+    async def test_concurrent_album_consumes_one_slot_and_gets_one_receipt_per_sender(self):
+        with patch.object(app, "USER_RATE_LIMIT_COUNT", 8), patch.object(app, "ADMIN_IDS", {1}), \
+             patch.object(app, "send_message", new_callable=AsyncMock) as send:
+            for user, review in ((50, True), (51, False)):
+                with patch.object(app, "AI_MODERATION_ENABLED", review), \
+                     patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)):
+                    await asyncio.gather(*(app.handle_user_message(
+                        self.message(user, i, None, photo=[{"file_id": str(i)}], media_group_id="same"),
+                        user * 100 + i) for i in range(1, 11)))
+                send.assert_awaited_once_with(user, "留言已收到，我看到後會通過 Bot 回覆你。")
+                send.reset_mock()
+                self.assertEqual(database.fetchone(self.db_path,
+                    "SELECT message_count FROM user_rate_limits WHERE chat_id=?", (user,))[0], 1)
+        for sql in ("SELECT message_id FROM moderation_jobs WHERE chat_id=50",
+                    "SELECT source_message_id FROM admin_deliveries WHERE user_chat_id=51 AND delivery_kind='content'"):
+            self.assertEqual({row[0] for row in database.fetchall(self.db_path, sql)}, set(range(1, 11)))
+
     async def test_disabled_moderation_preserves_existing_delivery(self):
         with patch.object(app, "AI_MODERATION_ENABLED", False), patch.object(app, "SETTINGS", replace(app.SETTINGS, spam_rules_enabled=False)), \
              patch.object(app, "send_message", new_callable=AsyncMock):
@@ -333,9 +479,9 @@ class ModerationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_notice_is_coalesced_and_persistent(self):
         self.held()
-        self.assertEqual(repository.claim_notice(self.db_path), 1)
+        self.assertTrue(repository.claim_error_notice(self.db_path))
         database.initialize(self.db_path)
-        self.assertEqual(repository.claim_notice(self.db_path), 0)
+        self.assertFalse(repository.claim_error_notice(self.db_path))
 
     def test_removed_cf_endpoints_return_404(self):
         with TestClient(app.app) as client:

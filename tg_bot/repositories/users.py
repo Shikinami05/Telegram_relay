@@ -37,33 +37,6 @@ def get(db_path: Path, chat_id: int) -> sqlite3.Row | None:
     )
 
 
-def count(db_path: Path) -> int:
-    row = database.fetchone(db_path, "SELECT COUNT(*) AS total FROM users")
-    return int(row["total"]) if row else 0
-
-
-def list_recent(
-    db_path: Path,
-    limit: int,
-    offset: int,
-) -> list[sqlite3.Row]:
-    return database.fetchall(
-        db_path,
-        """
-        SELECT u.chat_id, u.username, u.first_name, u.last_name, u.last_message,
-               u.updated_at, b.chat_id AS blocked,
-               COALESCE(c.unread_count, 0) AS unread_count,
-               c.status AS conversation_status
-        FROM users u
-        LEFT JOIN blacklists b ON b.chat_id = u.chat_id
-        LEFT JOIN conversations c ON c.chat_id = u.chat_id
-        ORDER BY u.updated_at DESC, u.chat_id DESC
-        LIMIT ? OFFSET ?
-        """,
-        (limit, offset),
-    )
-
-
 def add_message_log(
     db_path: Path,
     chat_id: int,
@@ -133,7 +106,7 @@ def get_history(
             SELECT sender_type, text, edited_at, created_at
             FROM message_logs
             WHERE chat_id = ?
-              AND (telegram_message_id IS NULL OR telegram_message_id != ?)
+              AND NOT (sender_type = 'user' AND telegram_message_id IS ?)
             ORDER BY id DESC
             LIMIT ?
             """,
@@ -157,17 +130,4 @@ def add_admin_audit(
         ) VALUES (?, ?, ?, ?)
         """,
         (admin_id, action[:80], target_chat_id, details[:500]),
-    )
-
-
-def list_admin_audits(db_path: Path, limit: int = 20) -> list[sqlite3.Row]:
-    return database.fetchall(
-        db_path,
-        """
-        SELECT admin_id, action, target_chat_id, details, created_at
-        FROM admin_audit_logs
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (limit,),
     )

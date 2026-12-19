@@ -19,16 +19,26 @@ BUILTIN_RULES_TEXT = (
 )
 
 GAMBLING = ("哈希竞猜", "哈希博彩", "哈希单双", "哈希大小", "幸运哈希", "区块链彩票", "时时彩", "哈希投注", "哈希下注", "链上赌场")
-SOLICITATION = ("注册送", "充值送", "首充", "返佣", "代理招募", "下注", "投注", "包赔", "返水", "秒提", "进群", "联系客服", "入群领取", "充值奖励")
+PROMOTIONS = ("注册送", "充值送", "首充", "返佣", "包赔", "返水", "秒提", "充值奖励")
+CALLS_TO_ACTION = ("进群领取", "入群领取", "私聊领取", "联系客服", "联系领取", "加群领取")
+SOLICITATION = PROMOTIONS + CALLS_TO_ACTION + ("代理招募", "下注", "投注", "进群")
 SCHEMES = ("刷单返佣", "跑分招募", "出售成品号", "免押金兼职", "日结刷单", "成品号批发", "刷单日结")
 CONTACT = ("联系", "私聊", "加群", "进群", "招募", "领取")
 DISCUSSION = ("有人发", "有人给", "收到广告", "收到的广告", "收到一条", "举报", "屏蔽", "拦截", "诈骗", "别信", "不要相信", "怎么防", "如何防", "是什么意思", "是什么", "这是广告", "骗局", "是真的吗")
 LINKS = re.compile(r"(?<![\w@.-])(?:https?://[^\s<>\"'，。！？（）]+|(?:[\w-]+\.)+[\w-]{2,63}(?:/[^\s<>\"'，。！？（）]*)?)", re.IGNORECASE)
 
 
+VARIANTS = str.maketrans(
+    "競獎勵進領單結聯繫賭場註冊賠號賣騙舉報開額傳訊羣廣貼帳錢資現儲幣運雙區塊鏈時職務發給別麼攔詐這條獲優認體傭個剛請幫",
+    "竞奖励进领单结联系赌场注册赔号卖骗举报开额传讯群广贴帐钱资现储币运双区块链时职务发给别么拦诈这条获优认体佣个刚请帮",
+)
+REPORT = re.compile(r"^(?:(?:这是|我要|我想)?举报|求助|科普):")
+HELP = re.compile(r"(?:怎么|如何|请帮我)(?:屏蔽|拦截|举报|防止|防范)(?:这种|这些|这类)?(?:广告|消息|诈骗)?[呢啊吗?!.。]*$")
+
+
 def normalize(text: str) -> str:
     return "".join(char for char in unicodedata.normalize("NFKC", text).casefold()
-                   if not char.isspace() and unicodedata.category(char) != "Cf")
+                   if not char.isspace() and unicodedata.category(char) != "Cf").translate(VARIANTS)
 
 
 def read_rules(db_path: Path) -> list[tuple[str, str]]:
@@ -98,8 +108,15 @@ def check_custom(db_path: Path, text: str) -> str | None:
 
 def check_builtin(text: str) -> str | None:
     normalized = normalize(text)
-    if any(word in normalized for word in DISCUSSION):
+    # Explicit reports can quote a complete pitch. A stray disclaimer cannot excuse one.
+    if REPORT.match(normalized) or HELP.search(normalized):
         return None
+    if any(word in normalized for word in DISCUSSION):
+        offers = sum(word in normalized for word in PROMOTIONS)
+        if not (any(word in normalized for word in CALLS_TO_ACTION) or offers >= 2
+                or any(word in normalized for word in ("注册送", "充值送", "首充送", "首充有奖"))
+                or (offers and any(word in normalized for word in CONTACT))):
+            return None
     if any(topic in normalized and any(word in normalized.replace(topic, "") for word in SOLICITATION)
            for topic in GAMBLING):
         return "疑似博彩推廣話術"

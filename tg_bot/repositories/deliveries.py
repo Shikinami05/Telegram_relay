@@ -13,6 +13,11 @@ def claim_next_admin(db_path: Path, now: int | None = None) -> sqlite3.Row | Non
     current_time = int(time.time()) if now is None else now
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        # Also retire legacy rows whose notification dependency was never sent.
+        conn.execute(
+            "UPDATE admin_deliveries SET status='canceled', updated_at=CURRENT_TIMESTAMP "
+            "WHERE status='pending' AND user_chat_id IN (SELECT chat_id FROM blacklists)"
+        )
         delivery = conn.execute(
             """
             SELECT *
@@ -77,13 +82,15 @@ def complete_admin(
             str(delivery["delivery_kind"]),
             result.message_thread_id,
         )
+        # A block may have canceled the claim while Telegram was accepting the send.
+        # Keep the real returned message ID and its reply mapping in that case.
         updated = conn.execute(
             """
             UPDATE admin_deliveries
             SET status = 'sent', admin_message_id = ?,
                 admin_message_thread_id = ?, last_error = '',
                 sent_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND status = 'sending'
+            WHERE id = ? AND status IN ('sending', 'canceled')
             """,
             (result.message_id, result.message_thread_id, delivery["id"]),
         )
@@ -147,6 +154,7 @@ def claim_unalerted_admin(
         """
         SELECT * FROM admin_deliveries
         WHERE status IN ('failed', 'unknown') AND alerted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM blacklists WHERE chat_id=admin_deliveries.user_chat_id)
           AND alert_next_attempt_at <= ?
         ORDER BY updated_at, id
         LIMIT 1
@@ -190,6 +198,11 @@ def defer_admin_alert(
 def retry_admin(db_path: Path, delivery_id: int) -> str:
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "UPDATE admin_deliveries SET status='canceled', updated_at=CURRENT_TIMESTAMP "
+            "WHERE id=? AND status IN ('failed','unknown','pending','sending') "
+            "AND user_chat_id IN (SELECT chat_id FROM blacklists)", (delivery_id,),
+        )
         delivery = conn.execute(
             "SELECT status FROM admin_deliveries WHERE id = ?",
             (delivery_id,),

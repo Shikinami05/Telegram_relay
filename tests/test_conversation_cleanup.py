@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+os.environ["TG_BOT_SKIP_DOTENV"] = "1"
 os.environ.setdefault("BOT_TOKEN", "test-token")
 os.environ.setdefault("WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("ADMIN_IDS", "1,2")
@@ -30,10 +31,11 @@ class ConversationCleanupTests(unittest.IsolatedAsyncioTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def receive(self, user=50, update=100, message_id=10):
+    def receive(self, user=50, update=100, message_id=10, *, edited=False):
         inbound.persist_event(self.db, update, {"id": user, "first_name": f"User {user}"},
-                              "private test message", user, message_id, event_type="message",
-                              title="message", edited=False, admin_ids={1, 2}, include_content_delivery=False)
+                              "private test message", user, message_id,
+                              event_type="edited_message" if edited else "message",
+                              title="message", edited=edited, admin_ids={1, 2}, include_content_delivery=False)
 
     def callback(self, data, admin=1):
         return {"id": "callback", "from": {"id": admin}, "data": data,
@@ -104,6 +106,31 @@ class ConversationCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conversations.get(self.db, 60)["unread_count"], 2)
         self.assertEqual(conversations.get(self.db, 70)["unread_count"], 1)
         self.assertEqual(app.get_admin_state(2), 60)
+
+    async def test_edit_of_unread_message_invalidates_both_confirmations_without_extra_unread(self):
+        self.receive()
+        await app.handle_callback(self.callback("delete:50:all:1"))
+        single = self.present.await_args.args[2]["inline_keyboard"][0][0]["callback_data"]
+        token, _ = conversations.prepare_cleanup(self.db, 1, now=100)
+        self.receive(update=101, edited=True)
+        row = conversations.get(self.db, 50)
+        self.assertEqual((row["last_inbound_seq"], row["unread_count"], row["inbound_revision"]), (1, 1, 2))
+        await app.handle_callback(self.callback(single))
+        self.assertIn("新留言或編輯", self.answer.await_args.args[1])
+        result = conversations.finish_cleanup(self.db, 1, token, now=101)
+        self.assertEqual(result, conversations.CleanupResult("archived", 0, 1))
+        self.assertIsNone(conversations.get(self.db, 50)["archived_at"])
+        self.assertEqual(conversations.get(self.db, 50)["unread_count"], 1)
+
+    async def test_confirmation_from_previous_version_cannot_archive(self):
+        self.receive()
+        token, _ = conversations.prepare_cleanup(self.db, 1, now=100)
+        database.execute(self.db, "UPDATE conversation_cleanups SET snapshot=? WHERE token=?",
+                         ("[[50, 1]]", token))
+        self.assertEqual(conversations.finish_cleanup(self.db, 1, token, now=101).status, "expired")
+        await app.handle_callback(self.callback("delete_confirm:50:1"))
+        self.assertIn("已失效", self.answer.await_args.args[1])
+        self.assertEqual(conversations.count_queue(self.db, "all"), 1)
 
     async def test_expired_canceled_replaced_and_cross_admin_tokens_do_not_delete(self):
         self.receive()

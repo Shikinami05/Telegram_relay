@@ -20,10 +20,43 @@ from tg_bot.repositories import (
 )
 from tg_bot.repositories import updates
 from tg_bot.telegram import TelegramAPIError, request
-from tg_bot.text import escape_html_limited, html_to_plain_text, truncate_text, utf16_length
+from tg_bot.text import (escape_html_limited, html_to_plain_text, needs_full_text,
+                         notification_preview, truncate_text, utf16_length)
 
 
 class SettingsTests(unittest.TestCase):
+    def test_skip_dotenv_bypasses_file_and_keeps_explicit_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "VERSION").write_text("1.0.0", encoding="ascii")
+            (root / ".env").write_text("TELEGRAM_INLINE_RETRY_MAX_SECONDS=bad\n", encoding="ascii")
+            env = {"BOT_TOKEN": "test", "WEBHOOK_SECRET": "secret", "ADMIN_IDS": "1", "TG_BOT_SKIP_DOTENV": "1"}
+            with patch.dict(os.environ, env, clear=True):
+                with patch("tg_bot.config.load_dotenv") as loader:
+                    self.assertEqual(load_settings(root).telegram_inline_retry_max_seconds, 5)
+                    loader.assert_not_called()
+                del os.environ["TG_BOT_SKIP_DOTENV"]
+                with self.assertRaisesRegex(RuntimeError, "TELEGRAM_INLINE_RETRY_MAX_SECONDS"):
+                    load_settings(root)
+
+    def test_key_validation_matches_configuration_editor_for_both_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "VERSION").write_text("1.0.0", encoding="ascii")
+            env = {"BOT_TOKEN": "test", "WEBHOOK_SECRET": "secret", "ADMIN_IDS": "1"}
+            for name in ("AI_API_KEY", "DEEPSEEK_API_KEY"):
+                for invalid in ("abc", "sk-abc def", "a" * 257, "test/key"):
+                    with patch.dict(os.environ, {**env, name: invalid}, clear=True):
+                        with self.assertRaisesRegex(RuntimeError, name) as error:
+                            load_settings(root)
+                        self.assertNotIn(invalid, str(error.exception))
+                with patch.dict(os.environ, {**env, name: "  sk-test.key_1  "}, clear=True):
+                    self.assertEqual(load_settings(root).moderation_key, "sk-test.key_1")
+            for provider, key in (("siliconflow", ""), ("deepseek", "sk-active-key")):
+                with patch.dict(os.environ, {**env, "AI_PROVIDER": provider, "AI_API_KEY": key,
+                                             "DEEPSEEK_API_KEY": "unused placeholder"}, clear=True):
+                    self.assertEqual(load_settings(root).moderation_key, key)
+
     def test_valid_settings_are_typed_and_owner_defaults_to_admins(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             base_dir = Path(temp_dir)
@@ -82,6 +115,36 @@ class SettingsTests(unittest.TestCase):
 
 
 class DatabaseModuleTests(unittest.TestCase):
+    def test_album_migration_timeout_interruption_and_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "legacy.db"
+            with database.connect(db) as conn:
+                conn.execute("CREATE TABLE user_rate_limits(chat_id INTEGER PRIMARY KEY, window_started_at INTEGER, "
+                             "message_count INTEGER, blocked_until INTEGER, last_notified_at INTEGER)")
+                conn.execute("INSERT INTO user_rate_limits VALUES(50,100,1,0,0)")
+                conn.commit()
+            database.initialize(db)
+            def rate(group, now):
+                return access.check_message_rate_limit(db, 50, 5, 60, 60, group, now=now)
+            self.assertEqual(rate("first", 101), (True, False, 0, True))
+            self.assertEqual(rate("first", 102), (True, False, 0, False))
+            self.assertEqual(rate("first", 120), (True, False, 0, True))
+            self.assertEqual(rate(None, 121), (True, False, 0, True))
+            self.assertEqual(rate("first", 122), (True, False, 0, True))
+            self.assertEqual(rate("other", 123), (False, True, 60, False))
+            self.assertEqual(rate("first", 124), (False, False, 59, False))
+
+    def test_message_lookup_and_unread_indexes_survive_reinitialization(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test.db"
+            database.initialize(db)
+            database.initialize(db)
+            for name, columns in (
+                ("idx_admin_deliveries_admin_message", ["admin_chat_id", "admin_message_id"]),
+                ("idx_conversations_archived_unread", ["archived_at", "unread_count", "last_user_message_at"]),
+            ):
+                self.assertEqual([r["name"] for r in database.fetchall(db, f"PRAGMA index_info({name})")], columns)
+
     def test_message_link_survives_reconnect_and_admin_message_is_unique(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "bot.db"
@@ -328,6 +391,18 @@ class TelegramTransportTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TextModuleTests(unittest.TestCase):
+    def test_only_lossy_entities_and_visible_utf16_overflow_need_extra_copy(self):
+        for kind in ("url", "mention", "hashtag", "email", "phone_number", "bot_command"):
+            self.assertFalse(needs_full_text({"text": "visible", "entities": [{"type": kind}]}), kind)
+        for kind in ("text_link", "text_mention", "spoiler", "bold", "italic", "underline", "strikethrough",
+                     "code", "pre", "blockquote", "expandable_blockquote", "custom_emoji"):
+            self.assertTrue(needs_full_text({"text": "rich", "entities": [{"type": kind}]}), kind)
+        for text in ("<&" * 850, "\U0001f600" * 850):
+            self.assertFalse(needs_full_text({"text": text}))
+            self.assertEqual(html_to_plain_text(notification_preview(text)), text)
+            self.assertTrue(needs_full_text({"text": text + "x"}))
+            self.assertLessEqual(utf16_length(html_to_plain_text(notification_preview(text + "x"))), 1700)
+
     def test_html_and_length_helpers_preserve_telegram_limits(self) -> None:
         self.assertEqual(html_to_plain_text("<b>A &amp; B</b>"), "A & B")
         self.assertEqual(truncate_text("abcdef", 4), "abc…")

@@ -62,6 +62,20 @@ if resolve_app_identity "tg-bot" >/dev/null 2>&1; then
     exit 1
 fi
 
+validate_initial_credentials "123:synthetic" "10,20"
+for invalid in "" " 123" "123 " "1 2" $'1\t2' $'1\n2' $'1\r2'; do
+    if validate_initial_credentials "$invalid" "10" || validate_initial_credentials "token" "$invalid"; then
+        echo "Empty or whitespace-containing credentials must be rejected" >&2
+        exit 1
+    fi
+done
+for invalid in "abc" ",1" "1," "1,,2"; do
+    if validate_initial_credentials "token" "$invalid"; then
+        echo "Invalid administrator IDs must be rejected" >&2
+        exit 1
+    fi
+done
+
 validate_release_tag "v1.2.3"
 validate_release_tag "v0.0.0"
 for invalid_tag in "1.2.3" "v01.2.3" "v1.2" "v1.2.3-rc1" "main"; do

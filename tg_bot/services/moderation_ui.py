@@ -103,6 +103,9 @@ class ModerationInbox:
             await self.answer(callback_id)
             await self.detail(admin_id, job, page, category, callback)
             return
+        if action in {"moderation_block", "moderation_confirm"} and job["chat_id"] in self.admin_ids:
+            await self.answer(callback_id, "無法封鎖管理員或負責人")
+            return
         if action == "moderation_block":
             await self.answer(callback_id)
             await self.present(admin_id, f"<b>封鎖聯絡人</b>\n\n使用者 <code>{job['chat_id']}</code> 的所有待處理留言和後續訊息將被攔截。",

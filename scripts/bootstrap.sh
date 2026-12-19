@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPOSITORY_URL="https://github.com/Shikinami05/TelegramCustomerServiceBot.git"
+REPOSITORY_URL="https://github.com/Shikinami05/Telegram_relay.git"
 SERVICE_NAME="${SERVICE_NAME:-tg-bot}"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
@@ -44,8 +44,9 @@ if [[ -e "$PROJECT_DIR" ]]; then
         echo "  $PROJECT_DIR" >&2
         exit 1
     fi
-    runuser -u "$APP_USER" -- git -C "$PROJECT_DIR" remote set-url \
-        origin "$REPOSITORY_URL"
+    if ! runuser -u "$APP_USER" -- git -C "$PROJECT_DIR" remote get-url origin >/dev/null 2>&1; then
+        runuser -u "$APP_USER" -- git -C "$PROJECT_DIR" remote add origin "$REPOSITORY_URL"
+    fi
     if [[ -f "$SERVICE_FILE" && -x "$PROJECT_DIR/venv/bin/python" ]]; then
         echo "Existing installation found. Updating it to the latest release..."
         APP_USER="$APP_USER" \

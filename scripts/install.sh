@@ -81,9 +81,9 @@ runuser -u "$APP_USER" -- "$PROJECT_DIR/venv/bin/python" -m pip install --upgrad
 runuser -u "$APP_USER" -- "$PROJECT_DIR/venv/bin/pip" install -r "$PROJECT_DIR/requirements.txt"
 
 if [[ ! -f "$PROJECT_DIR/.env" ]]; then
-    read -r -s -p "BOT_TOKEN: " BOT_TOKEN_INPUT
+    IFS= read -r -s -p "BOT_TOKEN: " BOT_TOKEN_INPUT
     echo
-    read -r -p "ADMIN_IDS (comma separated): " ADMIN_IDS_INPUT
+    IFS= read -r -p "ADMIN_IDS (comma separated): " ADMIN_IDS_INPUT
     WEBHOOK_URL_INPUT="${INSTALL_WEBHOOK_URL:-}"
     if [[ -z "$WEBHOOK_URL_INPUT" ]]; then
         read -r -p "Webhook URL (for example https://bot.example.com/tg/webhook): " WEBHOOK_URL_INPUT
@@ -91,6 +91,10 @@ if [[ ! -f "$PROJECT_DIR/.env" ]]; then
     WEBHOOK_SECRET_INPUT="$(openssl rand -hex 32)"
     if [[ -z "$BOT_TOKEN_INPUT" || -z "$ADMIN_IDS_INPUT" || -z "$WEBHOOK_URL_INPUT" ]]; then
         echo "BOT_TOKEN, ADMIN_IDS and Webhook URL are required." >&2
+        exit 1
+    fi
+    if ! validate_initial_credentials "$BOT_TOKEN_INPUT" "$ADMIN_IDS_INPUT"; then
+        echo "Use a token without whitespace and comma-separated numeric administrator IDs without spaces." >&2
         exit 1
     fi
     if [[ ! "$WEBHOOK_URL_INPUT" =~ ^https://[A-Za-z0-9.-]+(:443|:8443)?/tg/webhook$ ]]; then
@@ -104,9 +108,13 @@ if [[ ! -f "$PROJECT_DIR/.env" ]]; then
         printf 'ADMIN_IDS=%s\n' "$ADMIN_IDS_INPUT"
         printf 'OWNER_IDS=%s\n' "$ADMIN_IDS_INPUT"
         printf 'WEBHOOK_URL=%s\n' "$WEBHOOK_URL_INPUT"
+        printf 'ADMIN_PANEL_ENABLED=false\n'
         printf '\nSPAM_RULES_ENABLED=true\n'
         printf 'AI_MODERATION_ENABLED=false\n'
-        printf 'DEEPSEEK_MODEL=deepseek-flash\n'
+        printf 'AI_PROVIDER=deepseek\n'
+        printf 'AI_API_KEY=\n'
+        printf 'AI_MODEL=deepseek-flash\n'
+        printf 'MODERATION_MEDIA_POLICY=hold\n'
         printf 'MODERATION_TIMEOUT_SECONDS=15\n'
         printf 'MODERATION_DAILY_LIMIT=500\n'
         printf '\nDB_BACKUP_ENABLED=true\n'
@@ -150,7 +158,9 @@ runuser -u "$APP_USER" -- "$PROJECT_DIR/venv/bin/python" -m compileall -q tg_bot
 runuser -u "$APP_USER" -- "$PROJECT_DIR/venv/bin/python" -m py_compile \
     app.py scripts/manage_webhook.py scripts/manage_backup.py \
     scripts/manage_moderation.py
-runuser -u "$APP_USER" -- "$PROJECT_DIR/venv/bin/python" -m unittest discover -s tests -v
+runuser -u "$APP_USER" -- env -i HOME="$APP_HOME" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+    TG_BOT_SKIP_DOTENV=1 BOT_TOKEN=test-token WEBHOOK_SECRET=test-secret ADMIN_IDS=1,2 \
+    "$PROJECT_DIR/venv/bin/python" -m unittest discover -s tests -v
 
 systemctl daemon-reload
 systemctl enable --now "$SERVICE_NAME"

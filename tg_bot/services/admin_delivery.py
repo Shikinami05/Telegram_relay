@@ -49,22 +49,15 @@ async def process_delivery(
     delivery: sqlite3.Row,
     send_message: SendMessage,
     copy_message: CopyMessage,
-    format_message: Callable[[sqlite3.Row], str],
-    user_keyboard: Callable[[int, int | None], dict[str, Any]],
+    notification_text: str,
+    reply_markup: dict[str, Any],
     complete: Callable[[sqlite3.Row, TelegramSendResult], None],
     mark_unknown: Callable[[int, str], None],
     defer_or_fail: Callable[[sqlite3.Row, TelegramSendResult], str],
 ) -> None:
     if delivery["delivery_kind"] == "notification":
         admin_chat_id = int(delivery["admin_chat_id"])
-        result = await send_message(
-            admin_chat_id,
-            format_message(delivery),
-            reply_markup=user_keyboard(
-                int(delivery["user_chat_id"]),
-                admin_chat_id,
-            ),
-        )
+        result = await send_message(admin_chat_id, notification_text, reply_markup=reply_markup)
     else:
         result = await copy_message(
             int(delivery["admin_chat_id"]),
@@ -73,13 +66,13 @@ async def process_delivery(
         )
     if result:
         try:
-            complete(delivery, result)
+            await asyncio.to_thread(complete, delivery, result)
         except Exception as exc:
             with contextlib.suppress(Exception):
-                mark_unknown(int(delivery["id"]), str(exc))
+                await asyncio.to_thread(mark_unknown, int(delivery["id"]), str(exc))
             raise
         return
-    defer_or_fail(delivery, result)
+    await asyncio.to_thread(defer_or_fail, delivery, result)
 
 
 async def run_worker(
@@ -96,7 +89,9 @@ async def run_worker(
     while True:
         delivery: sqlite3.Row | None = None
         try:
-            failed_delivery = claim_unalerted()
+            if wakeup is not None:
+                wakeup.clear()
+            failed_delivery = await asyncio.to_thread(claim_unalerted)
             if failed_delivery:
                 try:
                     alerted = await alert(failed_delivery)
@@ -105,14 +100,14 @@ async def run_worker(
                         "Administrator delivery failure alert failed delivery_id=%s",
                         failed_delivery["id"],
                     )
-                    defer_alert(failed_delivery)
+                    await asyncio.to_thread(defer_alert, failed_delivery)
                 else:
                     if alerted:
-                        mark_alerted(int(failed_delivery["id"]))
+                        await asyncio.to_thread(mark_alerted, int(failed_delivery["id"]))
                     else:
-                        defer_alert(failed_delivery)
+                        await asyncio.to_thread(defer_alert, failed_delivery)
 
-            delivery = claim_next()
+            delivery = await asyncio.to_thread(claim_next)
             if delivery:
                 await process(delivery)
                 continue
@@ -121,7 +116,6 @@ async def run_worker(
             if wakeup is None:
                 await asyncio.sleep(2)
                 continue
-            wakeup.clear()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(wakeup.wait(), timeout=5)
         except asyncio.CancelledError:
@@ -130,5 +124,5 @@ async def run_worker(
             logger.exception("Administrator delivery worker failed")
             if delivery:
                 with contextlib.suppress(Exception):
-                    mark_unknown(int(delivery["id"]), str(exc))
+                    await asyncio.to_thread(mark_unknown, int(delivery["id"]), str(exc))
             await asyncio.sleep(2)

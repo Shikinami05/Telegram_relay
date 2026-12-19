@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from tg_bot import database
-from tg_bot.repositories import inbound
+from tg_bot.repositories import access, inbound
+from tg_bot.text import needs_full_text
 
 
 def enqueue(db_path: Path, update_id: int, chat_id: int, message_id: int,
@@ -14,6 +15,8 @@ def enqueue(db_path: Path, update_id: int, chat_id: int, message_id: int,
     version_at = int(snapshot.get("edit_date") or snapshot.get("date") or 0)
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM blacklists WHERE chat_id=?", (chat_id,)).fetchone():
+            return "blocked"
         latest = conn.execute(
             "SELECT update_id, version_at FROM moderation_jobs WHERE chat_id=? AND message_id=? "
             "ORDER BY version_at DESC, update_id DESC LIMIT 1", (chat_id, message_id),
@@ -58,6 +61,15 @@ def claim_next(db_path: Path) -> sqlite3.Row | None:
         return row
 
 
+def reserve_test_pair(db_path: Path, daily_limit: int) -> bool:
+    with database.connect(db_path) as conn:
+        conn.execute("INSERT OR IGNORE INTO moderation_usage(day) VALUES(date('now'))")
+        reserved = conn.execute("UPDATE moderation_usage SET requests=requests+2 "
+                                "WHERE day=date('now') AND requests<=?", (daily_limit - 2,)).rowcount
+        conn.commit()
+        return bool(reserved)
+
+
 def reserve_request(db_path: Path, update_id: int, daily_limit: int) -> bool:
     with database.connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -72,6 +84,11 @@ def reserve_request(db_path: Path, update_id: int, daily_limit: int) -> bool:
         conn.execute("UPDATE moderation_jobs SET requested_at=CURRENT_TIMESTAMP WHERE update_id=?", (update_id,))
         conn.commit()
         return True
+
+
+def mark_blocked(db_path: Path, update_id: int) -> None:
+    database.execute(db_path, "UPDATE moderation_jobs SET status='blocked',updated_at=CURRENT_TIMESTAMP "
+                     "WHERE update_id=? AND status='running'", (update_id,))
 
 
 def hold(db_path: Path, update_id: int, reason: str, verdict: str = "error") -> None:
@@ -137,12 +154,13 @@ def approve(db_path: Path, update_id: int, admin_ids: set[int], admin_id: int | 
         message = json.loads(row["snapshot"])
         edited = bool(row["edited"])
         has_media = bool({"photo", "video", "document", "audio", "voice", "animation",
-                          "sticker", "video_note", "location", "contact"}.intersection(message))
+                          "sticker", "video_note", "venue", "location", "contact"}.intersection(message))
         inbound.persist_event(
             db_path, update_id, message["from"], row["summary"], row["chat_id"], row["message_id"],
             event_type="edited_message" if edited else "message", title="使用者修改了訊息" if edited else "收到使用者訊息",
             edited=edited, admin_ids=admin_ids,
-            include_content_delivery=has_media and not bool(message.get("text")), connection=conn,
+            include_content_delivery=needs_full_text(message) if message.get("text") else has_media,
+            connection=conn,
         )
         conn.execute("UPDATE moderation_jobs SET status='approved',decided_by=?,updated_at=CURRENT_TIMESTAMP WHERE update_id=?",
                      (admin_id, update_id))
@@ -163,10 +181,7 @@ def block(db_path: Path, update_id: int, admin_id: int) -> bool:
         conn.execute("INSERT INTO blacklists(chat_id,reason,created_by) VALUES(?,'廣告審核確認',?) "
                      "ON CONFLICT(chat_id) DO UPDATE SET reason=excluded.reason,created_by=excluded.created_by",
                      (chat_id, admin_id))
-        conn.execute("UPDATE moderation_jobs SET status='blocked',decided_by=?,updated_at=CURRENT_TIMESTAMP "
-                     "WHERE chat_id=? AND status IN ('held','queued','running')", (admin_id, chat_id))
-        conn.execute("UPDATE admin_deliveries SET status='canceled' WHERE user_chat_id=? AND status IN ('pending','failed')", (chat_id,))
-        conn.execute("DELETE FROM admin_states WHERE target_chat_id=?", (chat_id,))
+        access.stop_contact_in_connection(conn, chat_id, admin_id)
         conn.execute("INSERT INTO admin_audit_logs(admin_id,action,target_chat_id,details) VALUES(?,'moderation_block',?,?)",
                      (admin_id, chat_id, f"update_id={update_id}"))
         conn.commit()
@@ -180,23 +195,6 @@ def is_current(db_path: Path, update_id: int) -> bool:
         "AND (n.version_at>j.version_at OR (n.version_at=j.version_at AND n.update_id>j.update_id))) "
         "AND NOT EXISTS(SELECT 1 FROM blacklists b WHERE b.chat_id=j.chat_id)",
         (update_id,)) is not None
-
-
-def claim_notice(db_path: Path) -> int:
-    with database.connect(db_path) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("SELECT update_id,updated_at FROM moderation_jobs WHERE status='held' ORDER BY update_id").fetchall()
-        count = len(rows)
-        if not count:
-            return 0
-        signature = hashlib.sha256(str([tuple(row) for row in rows]).encode()).hexdigest()
-        cursor = conn.execute(
-            "INSERT INTO moderation_notices(id,sent_at,signature) VALUES(1,CURRENT_TIMESTAMP,?) "
-            "ON CONFLICT(id) DO UPDATE SET sent_at=CURRENT_TIMESTAMP,signature=excluded.signature "
-            "WHERE sent_at < datetime('now','-10 minutes') AND signature<>excluded.signature", (signature,)
-        )
-        conn.commit()
-        return count if cursor.rowcount else 0
 
 
 def claim_error_notice(db_path: Path) -> bool:
@@ -236,8 +234,16 @@ def config_input(db_path: Path, admin_id: int, prompt_id: int) -> sqlite3.Row | 
 
 
 def pending_config_input(db_path: Path, admin_id: int) -> sqlite3.Row | None:
-    return database.fetchone(db_path, "SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
-                             "ORDER BY prompt_id DESC LIMIT 1", (admin_id,))
+    now = int(time.time())
+    with database.connect(db_path) as conn:
+        row = conn.execute("SELECT * FROM admin_config_inputs WHERE admin_id=? AND status='pending' "
+                           "ORDER BY prompt_id DESC LIMIT 1", (admin_id,)).fetchone()
+        if row is None or row["expires_at"] >= now:
+            return row
+        conn.execute("UPDATE admin_config_inputs SET status='expired' "
+                     "WHERE admin_id=? AND status='pending' AND expires_at<?", (admin_id, now))
+        conn.commit()
+        return None
 
 
 def consume_config_input(db_path: Path, admin_id: int, prompt_id: int) -> bool:

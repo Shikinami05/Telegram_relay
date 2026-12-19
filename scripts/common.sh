@@ -49,6 +49,10 @@ git_as_app() {
     runuser -u "$APP_USER" -- git "$@"
 }
 
+validate_initial_credentials() {
+    [[ -n "$1" && ! "$1" =~ [[:space:]] && "$2" =~ ^[0-9]+(,[0-9]+)*$ ]]
+}
+
 validate_release_tag() {
     local version="$1"
     [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
@@ -65,6 +69,20 @@ require_clean_git_checkout() {
         echo "The Git checkout has local changes; operation aborted." >&2
         return 1
     fi
+}
+
+bot_health_matches() {
+    local python_bin="$1" expected_version="$2" response
+    response="$(curl --fail --silent --max-time 2 http://127.0.0.1:9000/healthz)" || return 1
+    "$python_bin" -c '
+import json
+import sys
+try:
+    health = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+sys.exit(not (isinstance(health, dict) and health.get("ok") is True and health.get("version") == sys.argv[1]))
+' "$expected_version" <<< "$response"
 }
 
 resolve_release_tag() {
